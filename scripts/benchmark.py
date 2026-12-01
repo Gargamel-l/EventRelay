@@ -1,7 +1,6 @@
 """Bounded API ingestion benchmark. Measure delivery latency separately via metrics.
 
 Run with the project's Python environment; httpx is a backend dependency.
-Never prints a credential or event payload. Results are measurements, not targets.
 """
 
 from __future__ import annotations
@@ -16,13 +15,17 @@ import sys
 import time
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 
+ERROR_SAMPLE_LIMIT = 10
 
-def bounded_int(low: int, high: int):
+
+def bounded_int(low: int, high: int) -> Callable[[str], int]:
     def parse(value: str) -> int:
         number = int(value)
         if not low <= number <= high:
@@ -42,34 +45,38 @@ def percentile(values: list[float], percentage: float) -> float | None:
     return round(ordered[lower] + (ordered[upper] - ordered[lower]) * (index - lower), 3)
 
 
-async def benchmark(args: argparse.Namespace) -> dict:
+async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     token = args.api_key or args.token
-    header = "X-API-Key" if args.api_key else "X-Admin-Token"
+    auth_header = "X-API-Key" if args.api_key else "X-Admin-Token"
     if not token:
-        raise ValueError("Set EVENTRELAY_ADMIN_TOKEN or EVENTRELAY_API_KEY, or pass --token/--api-key.")
+        raise ValueError(
+            "Set EVENTRELAY_ADMIN_TOKEN or EVENTRELAY_API_KEY, or pass --token/--api-key."
+        )
     run_id = str(uuid.uuid4())
-    latencies: list[float] = []
-    status_counts: Counter = Counter()
-    errors: list[str] = []
-    accepted = 0
+    request_latencies_ms: list[float] = []
+    status_counts: Counter[str] = Counter()
+    error_samples: list[str] = []
+    accepted_events = 0
     next_index = 0
     started_at = datetime.now(UTC).isoformat()
 
     async with httpx.AsyncClient(
         base_url=args.url.rstrip("/"),
-        headers={header: token},
+        headers={auth_header: token},
         timeout=args.timeout,
         follow_redirects=False,
-        limits=httpx.Limits(max_connections=args.concurrency, max_keepalive_connections=args.concurrency),
+        limits=httpx.Limits(
+            max_connections=args.concurrency, max_keepalive_connections=args.concurrency
+        ),
     ) as client:
 
-        async def send() -> None:
-            nonlocal accepted, next_index
+        async def send_requests() -> None:
+            nonlocal accepted_events, next_index
             while next_index < args.count:
-                # No await between reading and incrementing; this is one event loop.
+                # Claim the next index without yielding to another coroutine.
                 index = next_index
                 next_index += 1
-                started = time.perf_counter()
+                request_started = time.perf_counter()
                 try:
                     response = await client.post(
                         "/api/v1/events",
@@ -77,24 +84,28 @@ async def benchmark(args: argparse.Namespace) -> dict:
                             "project_id": args.project_id,
                             "event_type": args.event_type,
                             "idempotency_key": f"bench-{run_id}-{index}",
-                            "payload": {"benchmark_run": run_id, "sequence": index, "padding": "x" * args.payload_bytes},
+                            "payload": {
+                                "benchmark_run": run_id,
+                                "sequence": index,
+                                "padding": "x" * args.payload_bytes,
+                            },
                         },
                     )
                     status_counts[str(response.status_code)] += 1
                     if response.status_code == 202:
-                        accepted += 1
-                    elif len(errors) < 10:
-                        errors.append(f"request {index}: HTTP {response.status_code}")
+                        accepted_events += 1
+                    elif len(error_samples) < ERROR_SAMPLE_LIMIT:
+                        error_samples.append(f"request {index}: HTTP {response.status_code}")
                 except httpx.HTTPError as error:
                     status_counts["transport_error"] += 1
-                    if len(errors) < 10:
-                        errors.append(f"request {index}: {type(error).__name__}")
+                    if len(error_samples) < ERROR_SAMPLE_LIMIT:
+                        error_samples.append(f"request {index}: {type(error).__name__}")
                 finally:
-                    latencies.append((time.perf_counter() - started) * 1000)
+                    request_latencies_ms.append((time.perf_counter() - request_started) * 1000)
 
-        clock = time.perf_counter()
-        await asyncio.gather(*(send() for _ in range(min(args.concurrency, args.count))))
-        elapsed = time.perf_counter() - clock
+        run_started = time.perf_counter()
+        await asyncio.gather(*(send_requests() for _ in range(min(args.concurrency, args.count))))
+        duration_seconds = time.perf_counter() - run_started
 
     return {
         "benchmark": "eventrelay-event-ingestion",
@@ -116,17 +127,19 @@ async def benchmark(args: argparse.Namespace) -> dict:
             "event_type": args.event_type,
         },
         "results": {
-            "duration_seconds": round(elapsed, 3),
-            "accepted_events": accepted,
-            "accepted_events_per_second": round(accepted / elapsed, 3),
+            "duration_seconds": round(duration_seconds, 3),
+            "accepted_events": accepted_events,
+            "accepted_events_per_second": round(accepted_events / duration_seconds, 3),
             "responses": dict(status_counts),
             "request_latency_ms": {
-                "mean": round(statistics.mean(latencies), 3) if latencies else None,
-                "p50": percentile(latencies, 0.50),
-                "p95": percentile(latencies, 0.95),
-                "p99": percentile(latencies, 0.99),
+                "mean": round(statistics.mean(request_latencies_ms), 3)
+                if request_latencies_ms
+                else None,
+                "p50": percentile(request_latencies_ms, 0.50),
+                "p95": percentile(request_latencies_ms, 0.95),
+                "p99": percentile(request_latencies_ms, 0.99),
             },
-            "error_samples": errors,
+            "error_samples": error_samples,
         },
         "notes": [
             "Measures API acceptance, not end-to-end webhook completion.",
@@ -153,16 +166,16 @@ def main() -> int:
     if args.timeout <= 0 or args.timeout > 300:
         parser.error("--timeout must be in (0, 300]")
     try:
-        result = asyncio.run(benchmark(args))
+        report = asyncio.run(benchmark(args))
     except (ValueError, KeyboardInterrupt) as error:
         print(str(error) or "Benchmark interrupted", file=sys.stderr)
         return 2
-    rendered = json.dumps(result, indent=2, ensure_ascii=False)
-    print(rendered)
+    report_json = json.dumps(report, indent=2, ensure_ascii=False)
+    print(report_json)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered + "\n", encoding="utf-8")
-    return 0 if result["results"]["accepted_events"] == args.count else 1
+        args.output.write_text(report_json + "\n", encoding="utf-8")
+    return 0 if report["results"]["accepted_events"] == args.count else 1
 
 
 if __name__ == "__main__":
