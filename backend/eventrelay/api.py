@@ -8,11 +8,12 @@ import math
 import secrets
 import time
 from collections import defaultdict
-from typing import Annotated
+from collections.abc import Sequence
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
-from sqlalchemy import func, select, text, update
+from sqlalchemy import Row, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,11 +30,14 @@ from .security import hash_api_key, make_api_key, sign_payload, validate_target
 from .serialization import attempt_dict, delivery_dict, endpoint_dict, event_dict, iso
 
 router = APIRouter()
+DEMO_EVENT_TYPES = ("order.created", "payment.completed", "report.ready")
 
 
 def _admin_ok(request: Request, token: str | None) -> bool:
-    expected = request.app.state.settings.admin_token
-    return bool(expected and token and hmac.compare_digest(token.encode(), expected.encode()))
+    expected_token = request.app.state.settings.admin_token
+    return bool(
+        expected_token and token and hmac.compare_digest(token.encode(), expected_token.encode())
+    )
 
 
 async def require_admin(
@@ -63,7 +67,7 @@ async def _project(session: AsyncSession, project_id: str) -> Project:
     return project
 
 
-def _project_dict(project: Project, endpoints: int = 0, events: int = 0) -> dict:
+def _project_dict(project: Project, endpoints: int = 0, events: int = 0) -> dict[str, Any]:
     return {
         "id": project.id,
         "name": project.name,
@@ -73,7 +77,7 @@ def _project_dict(project: Project, endpoints: int = 0, events: int = 0) -> dict
     }
 
 
-def _fingerprint(event_type: str, payload: dict) -> str:
+def _fingerprint(event_type: str, payload: dict[str, Any]) -> str:
     try:
         body = json.dumps(
             {"event_type": event_type, "payload": payload},
@@ -93,49 +97,72 @@ async def _accept_event(session: AsyncSession, data: EventCreate) -> tuple[Event
     """The caller owns the transaction: event, fanout and outbox commit together."""
     fingerprint = _fingerprint(data.event_type, data.payload)
     if data.idempotency_key is not None:
-        existing = await session.scalar(
+        existing_event = await session.scalar(
             select(Event).where(
                 Event.project_id == data.project_id,
                 Event.idempotency_key == data.idempotency_key,
             )
         )
-        if existing is not None:
-            if not hmac.compare_digest(existing.payload_hash, fingerprint):
-                raise HTTPException(409, "Idempotency key was already used with different event data")
-            count = await session.scalar(
-                select(func.count()).select_from(Delivery).where(Delivery.event_id == existing.id)
+        if existing_event is not None:
+            if not hmac.compare_digest(existing_event.payload_hash, fingerprint):
+                raise HTTPException(
+                    409, "Idempotency key was already used with different event data"
+                )
+            delivery_count = await session.scalar(
+                select(func.count())
+                .select_from(Delivery)
+                .where(Delivery.event_id == existing_event.id)
             )
-            return existing, int(count or 0), True
+            return existing_event, int(delivery_count or 0), True
     now = utcnow()
     event = Event(
-        id=new_id(), project_id=data.project_id, event_type=data.event_type,
-        payload=data.payload, payload_hash=fingerprint,
-        idempotency_key=data.idempotency_key, created_at=now,
+        id=new_id(),
+        project_id=data.project_id,
+        event_type=data.event_type,
+        payload=data.payload,
+        payload_hash=fingerprint,
+        idempotency_key=data.idempotency_key,
+        created_at=now,
     )
     session.add(event)
     await session.flush()
-    endpoints = (await session.scalars(
-        select(Endpoint).where(Endpoint.project_id == data.project_id, Endpoint.enabled.is_(True))
-    )).all()
-    queued = []
+    endpoints = (
+        await session.scalars(
+            select(Endpoint).where(
+                Endpoint.project_id == data.project_id, Endpoint.enabled.is_(True)
+            )
+        )
+    ).all()
+    queued_deliveries: list[Delivery] = []
     for endpoint in endpoints:
         if "*" not in endpoint.event_types and data.event_type not in endpoint.event_types:
             continue
         delivery = Delivery(
-            id=new_id(), project_id=data.project_id, event_id=event.id,
-            endpoint_id=endpoint.id, status="pending", attempts=0, cycle_attempts=0,
-            replay_count=0, due_at=now, created_at=now, updated_at=now,
+            id=new_id(),
+            project_id=data.project_id,
+            event_id=event.id,
+            endpoint_id=endpoint.id,
+            status="pending",
+            attempts=0,
+            cycle_attempts=0,
+            replay_count=0,
+            due_at=now,
+            created_at=now,
+            updated_at=now,
         )
-        queued.append(delivery)
-    session.add_all(queued)
+        queued_deliveries.append(delivery)
+    session.add_all(queued_deliveries)
     await session.flush()
-    session.add_all([
-        Outbox(id=new_id(), delivery_id=delivery.id, available_at=now) for delivery in queued
-    ])
-    return event, len(queued), False
+    session.add_all(
+        [
+            Outbox(id=new_id(), delivery_id=delivery.id, available_at=now)
+            for delivery in queued_deliveries
+        ]
+    )
+    return event, len(queued_deliveries), False
 
 
-def _joined_delivery(delivery: Delivery, event: Event, endpoint: Endpoint) -> dict:
+def _joined_delivery(delivery: Delivery, event: Event, endpoint: Endpoint) -> dict[str, Any]:
     return {
         **delivery_dict(delivery),
         "event_type": event.event_type,
@@ -144,15 +171,23 @@ def _joined_delivery(delivery: Delivery, event: Event, endpoint: Endpoint) -> di
     }
 
 
-async def _delivery_rows(session: AsyncSession, project_id=None, status=None, limit=50) -> list:
-    query = select(Delivery, Event, Endpoint).join(Event, Delivery.event_id == Event.id).join(
-        Endpoint, Delivery.endpoint_id == Endpoint.id
+async def _delivery_rows(
+    session: AsyncSession,
+    project_id: str | None = None,
+    status: str | None = None,
+    limit: int = 50,
+) -> Sequence[Row[tuple[Delivery, Event, Endpoint]]]:
+    statement = (
+        select(Delivery, Event, Endpoint)
+        .join(Event, Delivery.event_id == Event.id)
+        .join(Endpoint, Delivery.endpoint_id == Endpoint.id)
     )
     if project_id:
-        query = query.where(Delivery.project_id == project_id)
+        statement = statement.where(Delivery.project_id == project_id)
     if status:
-        query = query.where(Delivery.status == status)
-    return (await session.execute(query.order_by(Delivery.created_at.desc(), Delivery.id).limit(limit))).all()
+        statement = statement.where(Delivery.status == status)
+    statement = statement.order_by(Delivery.created_at.desc(), Delivery.id).limit(limit)
+    return (await session.execute(statement)).all()
 
 
 @public.get("/health/live", tags=["Health"])
@@ -178,7 +213,8 @@ async def ready(request: Request) -> dict:
 @protected.get("/session", tags=["Session"])
 async def session_info(request: Request) -> dict:
     return {
-        "name": "EventRelay", "demo_mode": request.app.state.settings.demo_mode,
+        "name": "EventRelay",
+        "demo_mode": request.app.state.settings.demo_mode,
         "transport": _transport(request),
     }
 
@@ -186,33 +222,48 @@ async def session_info(request: Request) -> dict:
 @protected.get("/projects", tags=["Projects"])
 async def projects(request: Request) -> list[dict]:
     async with request.app.state.db.sessions() as session:
-        rows = (await session.scalars(select(Project).order_by(Project.created_at))).all()
-        endpoint_counts = dict((await session.execute(
-            select(Endpoint.project_id, func.count()).group_by(Endpoint.project_id)
-        )).all())
-        event_counts = dict((await session.execute(
-            select(Event.project_id, func.count()).group_by(Event.project_id)
-        )).all())
-        return [_project_dict(p, endpoint_counts.get(p.id, 0), event_counts.get(p.id, 0)) for p in rows]
+        project_rows = (await session.scalars(select(Project).order_by(Project.created_at))).all()
+        endpoint_counts = dict(
+            (
+                await session.execute(
+                    select(Endpoint.project_id, func.count()).group_by(Endpoint.project_id)
+                )
+            ).all()
+        )
+        event_counts = dict(
+            (
+                await session.execute(
+                    select(Event.project_id, func.count()).group_by(Event.project_id)
+                )
+            ).all()
+        )
+        return [
+            _project_dict(
+                project, endpoint_counts.get(project.id, 0), event_counts.get(project.id, 0)
+            )
+            for project in project_rows
+        ]
 
 
 @protected.post("/projects", status_code=201, tags=["Projects"])
 async def create_project(data: ProjectCreate, request: Request) -> dict:
-    key = make_api_key()
-    project = Project(id=new_id(), name=data.name, api_key_hash=hash_api_key(key), created_at=utcnow())
+    api_key = make_api_key()
+    project = Project(
+        id=new_id(), name=data.name, api_key_hash=hash_api_key(api_key), created_at=utcnow()
+    )
     async with request.app.state.db.sessions() as session, session.begin():
         session.add(project)
-    return {**_project_dict(project), "api_key": key}
+    return {**_project_dict(project), "api_key": api_key}
 
 
 @protected.get("/endpoints", tags=["Endpoints"])
 async def endpoints(request: Request, project_id: str | None = None) -> list[dict]:
     async with request.app.state.db.sessions() as session:
-        query = select(Endpoint).order_by(Endpoint.created_at)
+        statement = select(Endpoint).order_by(Endpoint.created_at)
         if project_id:
             await _project(session, project_id)
-            query = query.where(Endpoint.project_id == project_id)
-        return [endpoint_dict(row) for row in (await session.scalars(query)).all()]
+            statement = statement.where(Endpoint.project_id == project_id)
+        return [endpoint_dict(endpoint) for endpoint in (await session.scalars(statement)).all()]
 
 
 @protected.post("/endpoints", status_code=201, tags=["Endpoints"])
@@ -222,9 +273,16 @@ async def create_endpoint(data: EndpointCreate, request: Request) -> dict:
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     endpoint = Endpoint(
-        id=new_id(), project_id=data.project_id, name=data.name, url=data.url,
-        secret=secrets.token_urlsafe(32), event_types=data.event_types, enabled=True,
-        rate_limit_per_second=data.rate_limit_per_second, next_slot_at=0, created_at=utcnow(),
+        id=new_id(),
+        project_id=data.project_id,
+        name=data.name,
+        url=data.url,
+        secret=secrets.token_urlsafe(32),
+        event_types=data.event_types,
+        enabled=True,
+        rate_limit_per_second=data.rate_limit_per_second,
+        next_slot_at=0,
+        created_at=utcnow(),
     )
     async with request.app.state.db.sessions() as session, session.begin():
         await _project(session, data.project_id)
@@ -238,8 +296,8 @@ async def patch_endpoint(endpoint_id: str, data: EndpointPatch, request: Request
         endpoint = await session.get(Endpoint, endpoint_id)
         if endpoint is None:
             raise HTTPException(404, "Endpoint not found")
-        for key, value in data.model_dump(exclude_none=True).items():
-            setattr(endpoint, key, value)
+        for field, value in data.model_dump(exclude_none=True).items():
+            setattr(endpoint, field, value)
     return endpoint_dict(endpoint)
 
 
@@ -248,20 +306,33 @@ async def events(
     request: Request, project_id: str | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 50
 ) -> list[dict]:
     async with request.app.state.db.sessions() as session:
-        query = select(Event).order_by(Event.created_at.desc(), Event.id).limit(limit)
+        statement = select(Event).order_by(Event.created_at.desc(), Event.id).limit(limit)
         if project_id:
             await _project(session, project_id)
-            query = query.where(Event.project_id == project_id)
-        rows = (await session.scalars(query)).all()
-        counts = dict((await session.execute(
-            select(Delivery.event_id, func.count()).where(Delivery.event_id.in_([r.id for r in rows])).group_by(Delivery.event_id)
-        )).all()) if rows else {}
-        return [{**event_dict(row), "delivery_count": counts.get(row.id, 0)} for row in rows]
+            statement = statement.where(Event.project_id == project_id)
+        event_rows = (await session.scalars(statement)).all()
+        delivery_counts = {}
+        if event_rows:
+            delivery_counts = dict(
+                (
+                    await session.execute(
+                        select(Delivery.event_id, func.count())
+                        .where(Delivery.event_id.in_([event.id for event in event_rows]))
+                        .group_by(Delivery.event_id)
+                    )
+                ).all()
+            )
+        return [
+            {**event_dict(event), "delivery_count": delivery_counts.get(event.id, 0)}
+            for event in event_rows
+        ]
 
 
 @public.post("/api/v1/events", tags=["Events"])
 async def publish_event(
-    data: EventCreate, request: Request, response: Response,
+    data: EventCreate,
+    request: Request,
+    response: Response,
     x_admin_token: Annotated[str | None, Header()] = None,
     x_api_key: Annotated[str | None, Header()] = None,
     idempotency_key: Annotated[str | None, Header(max_length=128)] = None,
@@ -272,40 +343,57 @@ async def publish_event(
         if not idempotency_key.strip():
             raise HTTPException(422, "Idempotency key must not be empty")
         data = data.model_copy(update={"idempotency_key": idempotency_key})
-    factory = request.app.state.db.sessions
-    async with factory() as session:
+    session_factory = request.app.state.db.sessions
+    async with session_factory() as session:
         project = await session.get(Project, data.project_id)
-        admin = _admin_ok(request, x_admin_token)
-        key_ok = bool(project and x_api_key and hmac.compare_digest(hash_api_key(x_api_key), project.api_key_hash))
-        if not admin and not key_ok:
+        is_admin = _admin_ok(request, x_admin_token)
+        has_project_key = bool(
+            project
+            and x_api_key
+            and hmac.compare_digest(hash_api_key(x_api_key), project.api_key_hash)
+        )
+        if not is_admin and not has_project_key:
             raise HTTPException(401, "A valid project X-API-Key or X-Admin-Token is required")
         if project is None:
             raise HTTPException(404, "Project not found")
         try:
-            event, count, duplicate = await _accept_event(session, data)
+            event, delivery_count, duplicate = await _accept_event(session, data)
             await session.commit()
         except IntegrityError:
             await session.rollback()
             if data.idempotency_key is None:
                 raise
-            existing = await session.scalar(select(Event).where(
-                Event.project_id == data.project_id, Event.idempotency_key == data.idempotency_key
-            ))
-            if existing is None:
+            existing_event = await session.scalar(
+                select(Event).where(
+                    Event.project_id == data.project_id,
+                    Event.idempotency_key == data.idempotency_key,
+                )
+            )
+            if existing_event is None:
                 raise
-            if existing.payload_hash != _fingerprint(data.event_type, data.payload):
-                raise HTTPException(409, "Idempotency key was already used with different event data") from None
-            event = existing
-            count = int(await session.scalar(select(func.count()).select_from(Delivery).where(Delivery.event_id == event.id)) or 0)
+            if existing_event.payload_hash != _fingerprint(data.event_type, data.payload):
+                raise HTTPException(
+                    409, "Idempotency key was already used with different event data"
+                ) from None
+            event = existing_event
+            delivery_count = int(
+                await session.scalar(
+                    select(func.count()).select_from(Delivery).where(Delivery.event_id == event.id)
+                )
+                or 0
+            )
             duplicate = True
         response.status_code = 200 if duplicate else 202
-        return {"event": event_dict(event), "deliveries": count, "duplicate": duplicate}
+        return {"event": event_dict(event), "deliveries": delivery_count, "duplicate": duplicate}
 
 
 @protected.get("/deliveries", tags=["Deliveries"])
 async def deliveries(
-    request: Request, project_id: str | None = None,
-    status: Annotated[str | None, Query(pattern=r"^(pending|in_flight|retry|succeeded|dead)$")] = None,
+    request: Request,
+    project_id: str | None = None,
+    status: Annotated[
+        str | None, Query(pattern=r"^(pending|in_flight|retry|succeeded|dead)$")
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[dict]:
     async with request.app.state.db.sessions() as session:
@@ -318,18 +406,27 @@ async def deliveries(
 @protected.get("/deliveries/{delivery_id}", tags=["Deliveries"])
 async def delivery_detail(delivery_id: str, request: Request) -> dict:
     async with request.app.state.db.sessions() as session:
-        row = (await session.execute(
-            select(Delivery, Event, Endpoint).join(Event, Delivery.event_id == Event.id).join(
-                Endpoint, Delivery.endpoint_id == Endpoint.id
-            ).where(Delivery.id == delivery_id)
-        )).first()
+        row = (
+            await session.execute(
+                select(Delivery, Event, Endpoint)
+                .join(Event, Delivery.event_id == Event.id)
+                .join(Endpoint, Delivery.endpoint_id == Endpoint.id)
+                .where(Delivery.id == delivery_id)
+            )
+        ).first()
         if row is None:
             raise HTTPException(404, "Delivery not found")
-        attempts = (await session.scalars(
-            select(Attempt).where(Attempt.delivery_id == delivery_id).order_by(Attempt.number, Attempt.started_at)
-        )).all()
+        attempts = (
+            await session.scalars(
+                select(Attempt)
+                .where(Attempt.delivery_id == delivery_id)
+                .order_by(Attempt.number, Attempt.started_at)
+            )
+        ).all()
+        delivery, event, endpoint = row
         return {
-            "delivery": _joined_delivery(*row), "event": event_dict(row[1]),
+            "delivery": _joined_delivery(delivery, event, endpoint),
+            "event": event_dict(event),
             "attempts": [attempt_dict(attempt) for attempt in attempts],
         }
 
@@ -339,10 +436,18 @@ async def replay(delivery_id: str, request: Request) -> dict:
     async with request.app.state.db.sessions() as session, session.begin():
         now = utcnow()
         result = await session.execute(
-            update(Delivery).where(Delivery.id == delivery_id, Delivery.status.in_(["dead", "succeeded"])).values(
-                status="pending", replay_count=Delivery.replay_count + 1, cycle_attempts=0,
-                due_at=now, updated_at=now, lease_until=None, claim_token=None,
-                last_error=None, last_status_code=None,
+            update(Delivery)
+            .where(Delivery.id == delivery_id, Delivery.status.in_(["dead", "succeeded"]))
+            .values(
+                status="pending",
+                replay_count=Delivery.replay_count + 1,
+                cycle_attempts=0,
+                due_at=now,
+                updated_at=now,
+                lease_until=None,
+                claim_token=None,
+                last_error=None,
+                last_status_code=None,
             )
         )
         if not result.rowcount:
@@ -351,7 +456,8 @@ async def replay(delivery_id: str, request: Request) -> dict:
             raise HTTPException(409, "Only succeeded or dead deliveries can be replayed")
         outbox = await session.scalar(select(Outbox).where(Outbox.delivery_id == delivery_id))
         if outbox:
-            outbox.available_at, outbox.sent_at = now, None
+            outbox.available_at = now
+            outbox.sent_at = None
         else:
             session.add(Outbox(id=new_id(), delivery_id=delivery_id, available_at=now))
         delivery = await session.get(Delivery, delivery_id, populate_existing=True)
@@ -365,56 +471,93 @@ async def overview(request: Request, project_id: str | None = None) -> dict:
     async with request.app.state.db.sessions() as session:
         if project_id:
             await _project(session, project_id)
-        counts_query = select(Delivery.status, func.count()).group_by(Delivery.status)
-        event_query = select(func.count()).select_from(Event)
-        latency_query = select(func.avg(Attempt.duration_ms)).join(Delivery, Attempt.delivery_id == Delivery.id)
+        counts_statement = select(Delivery.status, func.count()).group_by(Delivery.status)
+        events_statement = select(func.count()).select_from(Event)
+        latency_statement = select(func.avg(Attempt.duration_ms)).join(
+            Delivery, Attempt.delivery_id == Delivery.id
+        )
         if project_id:
-            counts_query = counts_query.where(Delivery.project_id == project_id)
-            event_query = event_query.where(Event.project_id == project_id)
-            latency_query = latency_query.where(Delivery.project_id == project_id)
-        counts = dict((await session.execute(counts_query)).all())
-        totals = {key: counts.get(key, 0) for key in ["succeeded", "pending", "retry", "in_flight", "dead"]}
+            counts_statement = counts_statement.where(Delivery.project_id == project_id)
+            events_statement = events_statement.where(Event.project_id == project_id)
+            latency_statement = latency_statement.where(Delivery.project_id == project_id)
+        counts = dict((await session.execute(counts_statement)).all())
+        totals = {
+            key: counts.get(key, 0)
+            for key in ["succeeded", "pending", "retry", "in_flight", "dead"]
+        }
         totals["deliveries"] = sum(totals.values())
-        totals["events"] = int(await session.scalar(event_query) or 0)
-        terminal = totals["succeeded"] + totals["dead"]
-        hour = int(utcnow() // 3600) * 3600
-        beginning = hour - 23 * 3600
+        totals["events"] = int(await session.scalar(events_statement) or 0)
+        terminal_count = totals["succeeded"] + totals["dead"]
+        current_hour = int(utcnow() // 3600) * 3600
+        start_hour = current_hour - 23 * 3600
         # Bucket in Python for SQLite/PostgreSQL parity; only the last 24 hours are loaded.
-        activity_query = select(Delivery.status, Delivery.created_at).where(Delivery.created_at >= beginning)
+        activity_statement = select(Delivery.status, Delivery.created_at).where(
+            Delivery.created_at >= start_hour
+        )
         if project_id:
-            activity_query = activity_query.where(Delivery.project_id == project_id)
+            activity_statement = activity_statement.where(Delivery.project_id == project_id)
         buckets = defaultdict(lambda: {"succeeded": 0, "failed": 0, "pending": 0})
-        for state, created_at in (await session.execute(activity_query)).all():
+        for status, created_at in (await session.execute(activity_statement)).all():
             bucket = int(created_at // 3600) * 3600
-            category = "succeeded" if state == "succeeded" else "failed" if state == "dead" else "pending"
+            if status == "succeeded":
+                category = "succeeded"
+            elif status == "dead":
+                category = "failed"
+            else:
+                category = "pending"
             buckets[bucket][category] += 1
-        activity = [{"bucket": iso(beginning + i * 3600), **buckets[beginning + i * 3600]} for i in range(24)]
-        recent = [_joined_delivery(*row) for row in await _delivery_rows(session, project_id, limit=8)]
+        activity = [
+            {"bucket": iso(start_hour + offset * 3600), **buckets[start_hour + offset * 3600]}
+            for offset in range(24)
+        ]
+        recent_deliveries = [
+            _joined_delivery(*row) for row in await _delivery_rows(session, project_id, limit=8)
+        ]
         return {
-            "totals": totals, "success_rate": round(100 * totals["succeeded"] / terminal, 2) if terminal else 0,
-            "avg_latency_ms": round(float(await session.scalar(latency_query) or 0), 2),
-            "activity": activity, "recent_deliveries": recent, "transport": _transport(request),
+            "totals": totals,
+            "success_rate": round(100 * totals["succeeded"] / terminal_count, 2)
+            if terminal_count
+            else 0,
+            "avg_latency_ms": round(float(await session.scalar(latency_statement) or 0), 2),
+            "activity": activity,
+            "recent_deliveries": recent_deliveries,
+            "transport": _transport(request),
         }
 
 
 @public.get("/metrics", dependencies=[Depends(require_admin)], tags=["Observability"])
 async def metrics(request: Request) -> PlainTextResponse:
     async with request.app.state.db.sessions() as session:
-        counts = dict((await session.execute(select(Delivery.status, func.count()).group_by(Delivery.status))).all())
-        attempts = int(await session.scalar(select(func.count()).select_from(Attempt)) or 0)
-        avg_ms = float(await session.scalar(select(func.avg(Attempt.duration_ms))) or 0)
-        backlog = await session.scalar(select(func.min(Delivery.due_at)).where(Delivery.status.in_(["pending", "retry"])))
-        lines = ["# HELP eventrelay_deliveries Current deliveries by state.", "# TYPE eventrelay_deliveries gauge"]
+        counts = dict(
+            (
+                await session.execute(
+                    select(Delivery.status, func.count()).group_by(Delivery.status)
+                )
+            ).all()
+        )
+        attempt_count = int(await session.scalar(select(func.count()).select_from(Attempt)) or 0)
+        average_duration_ms = float(
+            await session.scalar(select(func.avg(Attempt.duration_ms))) or 0
+        )
+        oldest_due_at = await session.scalar(
+            select(func.min(Delivery.due_at)).where(Delivery.status.in_(["pending", "retry"]))
+        )
+        lines = [
+            "# HELP eventrelay_deliveries Current deliveries by state.",
+            "# TYPE eventrelay_deliveries gauge",
+        ]
         for state in ["pending", "in_flight", "retry", "succeeded", "dead"]:
             lines.append(f'eventrelay_deliveries{{status="{state}"}} {counts.get(state, 0)}')
         lines += [
             "# HELP eventrelay_recorded_attempts Persisted completed HTTP attempts.",
-            "# TYPE eventrelay_recorded_attempts gauge", f"eventrelay_recorded_attempts {attempts}",
+            "# TYPE eventrelay_recorded_attempts gauge",
+            f"eventrelay_recorded_attempts {attempt_count}",
             "# HELP eventrelay_attempt_duration_ms Average persisted attempt duration.",
-            "# TYPE eventrelay_attempt_duration_ms gauge", f"eventrelay_attempt_duration_ms {avg_ms:.3f}",
+            "# TYPE eventrelay_attempt_duration_ms gauge",
+            f"eventrelay_attempt_duration_ms {average_duration_ms:.3f}",
             "# HELP eventrelay_oldest_due_age_seconds Age of the oldest due queued delivery.",
             "# TYPE eventrelay_oldest_due_age_seconds gauge",
-            f"eventrelay_oldest_due_age_seconds {max(0, utcnow() - backlog) if backlog else 0:.3f}",
+            f"eventrelay_oldest_due_age_seconds {max(0, utcnow() - oldest_due_at) if oldest_due_at else 0:.3f}",
         ]
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
@@ -428,32 +571,67 @@ async def seed_demo(request: Request) -> dict:
     except ValueError as exc:
         raise HTTPException(422, f"Demo receiver URL is not allowed: {exc}") from None
     async with request.app.state.db.sessions() as session, session.begin():
-        project = await session.scalar(select(Project).where(Project.name == "EventRelay Demo").order_by(Project.created_at).limit(1))
+        project = await session.scalar(
+            select(Project)
+            .where(Project.name == "EventRelay Demo")
+            .order_by(Project.created_at)
+            .limit(1)
+        )
         if project:
-            endpoint = await session.scalar(select(Endpoint).where(Endpoint.project_id == project.id, Endpoint.url == settings.demo_receiver_url).limit(1))
+            endpoint = await session.scalar(
+                select(Endpoint)
+                .where(
+                    Endpoint.project_id == project.id, Endpoint.url == settings.demo_receiver_url
+                )
+                .limit(1)
+            )
         else:
-            project = Project(id=new_id(), name="EventRelay Demo", api_key_hash=hash_api_key(make_api_key()), created_at=utcnow())
+            project = Project(
+                id=new_id(),
+                name="EventRelay Demo",
+                api_key_hash=hash_api_key(make_api_key()),
+                created_at=utcnow(),
+            )
             session.add(project)
             await session.flush()
             endpoint = None
-        fresh = endpoint is None
-        if fresh:
+        created_endpoint = endpoint is None
+        if created_endpoint:
             endpoint = Endpoint(
-                id=new_id(), project_id=project.id, name="Demo receiver", url=settings.demo_receiver_url,
-                secret=secrets.token_urlsafe(32), event_types=["*"], enabled=True,
-                rate_limit_per_second=5, next_slot_at=0, created_at=utcnow(),
+                id=new_id(),
+                project_id=project.id,
+                name="Demo receiver",
+                url=settings.demo_receiver_url,
+                secret=secrets.token_urlsafe(32),
+                event_types=["*"],
+                enabled=True,
+                rate_limit_per_second=5,
+                next_slot_at=0,
+                created_at=utcnow(),
             )
             session.add(endpoint)
             await session.flush()
         if await session.get(DemoState, "receiver") is None:
             session.add(DemoState(id="receiver", mode="healthy"))
-        if fresh:
-            for i in range(6):
-                await _accept_event(session, EventCreate(
-                    project_id=project.id, event_type=["order.created", "payment.completed", "report.ready"][i % 3],
-                    payload={"reference": f"DEMO-{i + 1:04d}", "source": "EventRelay demo", "sequence": i + 1},
-                ))
-        return {"project_id": project.id, "endpoint_id": endpoint.id, "message": "Demo ready. Events are delivered by the real worker."}
+        if created_endpoint:
+            for index in range(6):
+                await _accept_event(
+                    session,
+                    EventCreate(
+                        project_id=project.id,
+                        event_type=DEMO_EVENT_TYPES[index % len(DEMO_EVENT_TYPES)],
+                        payload={
+                            "reference": f"DEMO-{index + 1:04d}",
+                            "source": "EventRelay demo",
+                            "sequence": index + 1,
+                        },
+                    ),
+                )
+        return {
+            "project_id": project.id,
+            "endpoint_id": endpoint.id,
+            "message": "Demo ready. Events are delivered by the real worker.",
+        }
 
 
 @protected.post("/demo/burst", tags=["Demo"])
@@ -461,11 +639,19 @@ async def burst(data: DemoBurst, request: Request) -> dict:
     _demo(request)
     async with request.app.state.db.sessions() as session, session.begin():
         await _project(session, data.project_id)
-        for i in range(data.count):
-            await _accept_event(session, EventCreate(
-                project_id=data.project_id, event_type=["order.created", "payment.completed", "report.ready"][i % 3],
-                payload={"reference": f"EVT-{secrets.token_hex(4).upper()}", "source": "demo burst", "sequence": i + 1},
-            ))
+        for index in range(data.count):
+            await _accept_event(
+                session,
+                EventCreate(
+                    project_id=data.project_id,
+                    event_type=DEMO_EVENT_TYPES[index % len(DEMO_EVENT_TYPES)],
+                    payload={
+                        "reference": f"EVT-{secrets.token_hex(4).upper()}",
+                        "source": "demo burst",
+                        "sequence": index + 1,
+                    },
+                ),
+            )
     return {"created": data.count}
 
 
@@ -500,26 +686,39 @@ async def demo_receiver(request: Request) -> JSONResponse:
     timestamp = request.headers.get("X-EventRelay-Timestamp", "")
     signature = request.headers.get("X-EventRelay-Signature", "")
     try:
-        value = float(timestamp)
-        if not math.isfinite(value) or abs(time.time() - value) > 300:
+        timestamp_seconds = float(timestamp)
+        if not math.isfinite(timestamp_seconds) or abs(time.time() - timestamp_seconds) > 300:
             raise ValueError
     except ValueError:
         raise HTTPException(401, "Invalid webhook timestamp") from None
     async with request.app.state.db.sessions() as session:
-        endpoints = (await session.scalars(
-            select(Endpoint).join(Delivery, Delivery.endpoint_id == Endpoint.id).where(
-                Delivery.event_id == event_id, Endpoint.id == endpoint_id,
-                Endpoint.url == request.app.state.settings.demo_receiver_url
+        endpoints = (
+            await session.scalars(
+                select(Endpoint)
+                .join(Delivery, Delivery.endpoint_id == Endpoint.id)
+                .where(
+                    Delivery.event_id == event_id,
+                    Endpoint.id == endpoint_id,
+                    Endpoint.url == request.app.state.settings.demo_receiver_url,
+                )
             )
-        )).all()
-        if not any(hmac.compare_digest(sign_payload(endpoint.secret, timestamp, body).encode(), signature.encode()) for endpoint in endpoints):
+        ).all()
+        signature_valid = any(
+            hmac.compare_digest(
+                sign_payload(endpoint.secret, timestamp, body).encode(), signature.encode()
+            )
+            for endpoint in endpoints
+        )
+        if not signature_valid:
             raise HTTPException(401, "Invalid webhook signature")
         state = await session.get(DemoState, "receiver")
         mode = state.mode if state else "healthy"
     if mode == "slow":
         await asyncio.sleep(request.app.state.settings.request_timeout + 2)
     if mode == "failing":
-        return JSONResponse({"accepted": False, "reason": "Simulated receiver failure"}, status_code=503)
+        return JSONResponse(
+            {"accepted": False, "reason": "Simulated receiver failure"}, status_code=503
+        )
     return JSONResponse({"accepted": True, "event_id": event_id})
 
 

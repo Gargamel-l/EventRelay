@@ -136,3 +136,31 @@ async def test_demo_receiver_rejects_tampered_body_and_stale_or_invalid_timestam
         assert (await demo.client.post(
             "/demo/receiver", headers=headers(timestamp), content=body
         )).status_code == 401
+
+
+async def test_burst_cycles_event_types_and_preserves_sequence(demo):
+    project = await demo.project()
+    await demo.endpoint(project["id"], url=demo.settings.demo_receiver_url)
+    response = await demo.client.post(
+        "/api/v1/demo/burst",
+        headers=demo.admin,
+        json={"project_id": project["id"], "count": 5},
+    )
+    assert response.status_code == 200 and response.json() == {"created": 5}
+
+    async with demo.db.sessions() as session:
+        events = (await session.scalars(select(Event))).all()
+        assert await session.scalar(select(func.count()).select_from(Delivery)) == 5
+        assert await session.scalar(select(func.count()).select_from(Outbox)) == 5
+    events = sorted(events, key=lambda event: event.payload["sequence"])
+    assert [event.payload["sequence"] for event in events] == [1, 2, 3, 4, 5]
+    assert [event.event_type for event in events] == [
+        "order.created",
+        "payment.completed",
+        "report.ready",
+        "order.created",
+        "payment.completed",
+    ]
+    assert all(event.project_id == project["id"] for event in events)
+    assert all(event.payload["source"] == "demo burst" for event in events)
+    assert all(event.payload["reference"].startswith("EVT-") for event in events)

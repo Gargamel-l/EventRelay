@@ -4,8 +4,9 @@ import asyncio
 
 import pytest
 from sqlalchemy import event as sqlalchemy_event
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
+from eventrelay.delivery import Outcome, claim_delivery, finish_delivery
 from eventrelay.models import Delivery, Event, Outbox, Project
 from eventrelay.security import hash_api_key
 
@@ -169,3 +170,124 @@ async def test_startup_requires_an_explicit_admin_token(harness_factory):
     with pytest.raises(RuntimeError, match="EVENTRELAY_ADMIN_TOKEN"):
         async with harness_factory(admin_token=""):
             pytest.fail("Application must not start without its administrator credential")
+
+
+async def test_lists_and_counts_are_scoped_to_the_requested_project(harness):
+    first = await harness.project("First")
+    second = await harness.project("Second")
+    first_endpoint = await harness.endpoint(first["id"])
+    await harness.endpoint(first["id"], name="Another receiver")
+    await harness.endpoint(second["id"])
+    for _ in range(2):
+        assert (await harness.publish(first["id"])).status_code == 202
+    assert (await harness.publish(second["id"])).status_code == 202
+    first_deliveries = await harness.deliveries(first["id"])
+    second_delivery = (await harness.deliveries(second["id"]))[0]
+    dead_delivery = first_deliveries[0]
+    async with harness.db.sessions() as session, session.begin():
+        await session.execute(
+            update(Delivery)
+            .where(Delivery.id.in_([dead_delivery["id"], second_delivery["id"]]))
+            .values(status="dead")
+        )
+
+    projects = (await harness.client.get("/api/v1/projects", headers=harness.admin)).json()
+    counts = {
+        project["id"]: (project["endpoint_count"], project["event_count"]) for project in projects
+    }
+    assert counts == {first["id"]: (2, 2), second["id"]: (1, 1)}
+
+    endpoints = await harness.client.get(
+        "/api/v1/endpoints", headers=harness.admin, params={"project_id": first["id"]}
+    )
+    assert endpoints.status_code == 200
+    assert len(endpoints.json()) == 2
+    assert first_endpoint["id"] in {endpoint["id"] for endpoint in endpoints.json()}
+    assert all(endpoint["project_id"] == first["id"] for endpoint in endpoints.json())
+
+    events = await harness.client.get(
+        "/api/v1/events",
+        headers=harness.admin,
+        params={"project_id": first["id"], "limit": 1},
+    )
+    assert events.status_code == 200
+    assert len(events.json()) == 1
+    assert events.json()[0]["project_id"] == first["id"]
+    assert events.json()[0]["delivery_count"] == 2
+
+    deliveries = await harness.client.get(
+        "/api/v1/deliveries",
+        headers=harness.admin,
+        params={"project_id": first["id"], "status": "dead", "limit": 1},
+    )
+    assert deliveries.status_code == 200
+    assert [delivery["id"] for delivery in deliveries.json()] == [dead_delivery["id"]]
+
+
+async def test_overview_and_metrics_include_only_the_expected_deliveries(harness):
+    first, _, _, succeeded = await harness.pending()
+    second = await harness.project("Second")
+    await harness.endpoint(second["id"])
+    assert (await harness.publish(first["id"])).status_code == 202
+    assert (await harness.publish(second["id"])).status_code == 202
+    failed = (await harness.deliveries(second["id"]))[0]
+    for delivery, outcome in [
+        (succeeded, Outcome(204, None, "", 12.5, False)),
+        (failed, Outcome(400, "Receiver returned HTTP 400", "", 42.5, False)),
+    ]:
+        claim = await claim_delivery(harness.db, harness.settings, delivery["id"])
+        assert claim is not None
+        assert await finish_delivery(harness.db, harness.settings, claim, outcome)
+
+    response = await harness.client.get(
+        "/api/v1/overview", headers=harness.admin, params={"project_id": first["id"]}
+    )
+    assert response.status_code == 200
+    overview = response.json()
+    assert overview["totals"] == {
+        "succeeded": 1,
+        "pending": 1,
+        "retry": 0,
+        "in_flight": 0,
+        "dead": 0,
+        "deliveries": 2,
+        "events": 2,
+    }
+    assert overview["success_rate"] == 100
+    assert overview["avg_latency_ms"] == 12.5
+    assert len(overview["activity"]) == 24
+    assert sum(bucket["succeeded"] for bucket in overview["activity"]) == 1
+    assert sum(bucket["pending"] for bucket in overview["activity"]) == 1
+    assert sum(bucket["failed"] for bucket in overview["activity"]) == 0
+    assert len(overview["recent_deliveries"]) == 2
+    assert all(delivery["project_id"] == first["id"] for delivery in overview["recent_deliveries"])
+
+    overview = (await harness.client.get("/api/v1/overview", headers=harness.admin)).json()
+    assert overview["totals"]["deliveries"] == overview["totals"]["events"] == 3
+    assert overview["success_rate"] == 50
+    assert overview["avg_latency_ms"] == 27.5
+
+    metrics = await harness.client.get("/metrics", headers=harness.admin)
+    assert metrics.status_code == 200
+    lines = metrics.text.splitlines()
+    assert 'eventrelay_deliveries{status="pending"} 1' in lines
+    assert 'eventrelay_deliveries{status="succeeded"} 1' in lines
+    assert 'eventrelay_deliveries{status="dead"} 1' in lines
+    assert "eventrelay_recorded_attempts 2" in lines
+    assert "eventrelay_attempt_duration_ms 27.500" in lines
+
+
+async def test_concurrent_idempotency_with_different_payloads_rejects_one_request(harness):
+    project = await harness.project()
+    await harness.endpoint(project["id"])
+    responses = await asyncio.gather(
+        *(
+            harness.publish(project["id"], idempotency_key="same-key", payload={"value": value})
+            for value in [1, 2]
+        )
+    )
+
+    assert sorted(response.status_code for response in responses) == [202, 409]
+    async with harness.db.sessions() as session:
+        for model in (Event, Delivery, Outbox):
+            assert await session.scalar(select(func.count()).select_from(model)) == 1
