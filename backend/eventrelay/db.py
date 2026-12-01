@@ -8,16 +8,20 @@ from .models import Base
 
 
 class Database:
-    def __init__(self, settings: Settings):
-        opts = {"pool_pre_ping": True}
-        if settings.database_url.startswith("sqlite"):
-            opts["connect_args"] = {"timeout": 30}
-        self.engine = create_async_engine(settings.database_url, **opts)
+    def __init__(self, settings: Settings) -> None:
+        is_sqlite = settings.database_url.startswith("sqlite")
+        engine_options = {"pool_pre_ping": True}
+        if is_sqlite:
+            engine_options["connect_args"] = {"timeout": 30}
+
+        self.engine = create_async_engine(
+            settings.database_url, **engine_options
+        )
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
-        if settings.database_url.startswith("sqlite"):
+        if is_sqlite:
 
             @event.listens_for(self.engine.sync_engine, "connect")
-            def sqlite_pragmas(connection, _record):
+            def sqlite_pragmas(connection, _record) -> None:
                 cursor = connection.cursor()
                 cursor.execute("PRAGMA foreign_keys=ON")
                 cursor.execute("PRAGMA busy_timeout=30000")
@@ -25,9 +29,8 @@ class Database:
                 cursor.close()
 
     async def create_schema(self) -> None:
-        async with self.engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        async with self.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
 
     async def close(self) -> None:
         await self.engine.dispose()
-
