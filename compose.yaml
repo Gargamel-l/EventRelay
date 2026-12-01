@@ -1,0 +1,75 @@
+name: eventrelay
+
+x-backend-environment: &backend-environment
+  EVENTRELAY_DATABASE_URL: postgresql+asyncpg://eventrelay:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/eventrelay
+  EVENTRELAY_RABBITMQ_URL: amqp://eventrelay:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/
+  EVENTRELAY_ADMIN_TOKEN: ${EVENTRELAY_ADMIN_TOKEN:?Set EVENTRELAY_ADMIN_TOKEN in .env}
+  EVENTRELAY_DEMO_MODE: ${EVENTRELAY_DEMO_MODE:-false}
+  EVENTRELAY_ALLOW_PRIVATE_URLS: ${EVENTRELAY_ALLOW_PRIVATE_URLS:-false}
+  EVENTRELAY_DEMO_RECEIVER_URL: http://api:8000/demo/receiver
+  EVENTRELAY_EMBEDDED_WORKER: "false"
+  EVENTRELAY_WORKER_CONCURRENCY: ${EVENTRELAY_WORKER_CONCURRENCY:-8}
+  EVENTRELAY_REQUEST_TIMEOUT: ${EVENTRELAY_REQUEST_TIMEOUT:-10}
+  EVENTRELAY_LEASE_SECONDS: ${EVENTRELAY_LEASE_SECONDS:-60}
+  EVENTRELAY_MAX_ATTEMPTS: ${EVENTRELAY_MAX_ATTEMPTS:-5}
+  EVENTRELAY_RETRY_BASE_SECONDS: ${EVENTRELAY_RETRY_BASE_SECONDS:-2}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: eventrelay
+      POSTGRES_USER: eventrelay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eventrelay -d eventrelay"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    hostname: eventrelay-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: eventrelay
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    image: eventrelay:local
+    build: .
+    environment: *backend-environment
+    ports:
+      - "127.0.0.1:${EVENTRELAY_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    image: eventrelay:local
+    build: .
+    command: ["python", "-m", "eventrelay.worker"]
+    environment: *backend-environment
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
