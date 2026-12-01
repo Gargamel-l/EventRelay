@@ -264,39 +264,38 @@ export function Modal({
   onClose: () => void;
   wide?: boolean;
 }) {
-  const container = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const first = container.current?.querySelector<HTMLElement>(
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const initialFocus = dialogRef.current?.querySelector<HTMLElement>(
       "input, textarea, select, button",
     );
-    first?.focus();
-    function key(event: KeyboardEvent) {
+    initialFocus?.focus();
+    function handleKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") onClose();
-      if (event.key === "Tab" && container.current) {
-        const nodes = [
-          ...container.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]',
-          ),
-        ];
-        const firstNode = nodes[0],
-          lastNode = nodes[nodes.length - 1];
-        if (event.shiftKey && document.activeElement === firstNode) {
-          event.preventDefault();
-          lastNode?.focus();
-        }
-        if (!event.shiftKey && document.activeElement === lastNode) {
-          event.preventDefault();
-          firstNode?.focus();
-        }
+      if (event.key !== "Tab" || !dialogRef.current) return;
+
+      const focusableElements = [
+        ...dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]',
+        ),
+      ];
+      const firstElement = focusableElements[0];
+      const lastElement = focusableElements[focusableElements.length - 1];
+      if (event.shiftKey && document.activeElement === firstElement) {
+        event.preventDefault();
+        lastElement?.focus();
+      } else if (!event.shiftKey && document.activeElement === lastElement) {
+        event.preventDefault();
+        firstElement?.focus();
       }
     }
-    document.addEventListener("keydown", key);
+    document.addEventListener("keydown", handleKeyDown);
     document.body.style.overflow = "hidden";
     return () => {
-      document.removeEventListener("keydown", key);
+      document.removeEventListener("keydown", handleKeyDown);
       document.body.style.overflow = "";
-      previous?.focus();
+      previousFocus?.focus();
     };
   }, [onClose]);
   return (
@@ -311,7 +310,7 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="modal-title"
-        ref={container}
+        ref={dialogRef}
       >
         <div className="modal-heading">
           <div>

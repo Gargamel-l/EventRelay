@@ -1,7 +1,43 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, displayDate, post } from "./api";
 import { CopyButton, FormError, Icon, StatusBadge } from "./components";
-import type { DeliveryDetail } from "./types";
+import type { Attempt, DeliveryDetail } from "./types";
+
+function AttemptItem({ attempt }: { attempt: Attempt }) {
+  const succeeded =
+    attempt.status_code !== null &&
+    attempt.status_code >= 200 &&
+    attempt.status_code < 300;
+  const statusClass = succeeded ? "ok" : "bad";
+
+  return (
+    <li>
+      <span className={`attempt-dot ${statusClass}`}>
+        <Icon name={succeeded ? "check" : "close"} size={12} />
+      </span>
+      <div className="attempt-content">
+        <div className="attempt-heading">
+          <b>
+            Attempt{" "}
+            {attempt.number.toString().padStart(2, "0")}
+          </b>
+          <span className={`http-code ${statusClass}`}>
+            {attempt.status_code || "ERROR"}
+          </span>
+          <span className="mono dim">{Math.round(attempt.duration_ms)} ms</span>
+        </div>
+        <p>{displayDate(attempt.started_at)}</p>
+        {attempt.error && <div className="attempt-error">{attempt.error}</div>}
+        {attempt.response_body && (
+          <details>
+            <summary>Response body</summary>
+            <pre>{attempt.response_body}</pre>
+          </details>
+        )}
+      </div>
+    </li>
+  );
+}
 
 export default function DeliveryDrawer({
   id,
@@ -15,17 +51,18 @@ export default function DeliveryDrawer({
   const [detail, setDetail] = useState<DeliveryDetail | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const panel = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
   const load = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal): Promise<void> => {
       try {
         setDetail(
           await api<DeliveryDetail>(`/api/v1/deliveries/${id}`, { signal }),
         );
         setError("");
-      } catch (e) {
-        if (!(e instanceof DOMException && e.name === "AbortError"))
-          setError(e instanceof Error ? e.message : "Could not load delivery");
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === "AbortError")) {
+          setError(error instanceof Error ? error.message : "Could not load delivery");
+        }
       }
     },
     [id],
@@ -42,53 +79,57 @@ export default function DeliveryDrawer({
     };
   }, [load]);
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    panel.current?.focus();
+    const previousFocus = document.activeElement as HTMLElement | null;
+    panelRef.current?.focus();
     document.body.style.overflow = "hidden";
-    const onKey = (event: KeyboardEvent) => {
+    const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
-      if (event.key === "Tab" && panel.current) {
-        const nodes = [
-          ...panel.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input, textarea, a[href], [tabindex="0"]',
-          ),
-        ];
-        if (
-          event.shiftKey &&
-          (document.activeElement === nodes[0] ||
-            document.activeElement === panel.current)
-        ) {
-          event.preventDefault();
-          nodes[nodes.length - 1]?.focus();
-        } else if (
-          !event.shiftKey &&
-          document.activeElement === nodes[nodes.length - 1]
-        ) {
-          event.preventDefault();
-          nodes[0]?.focus();
-        }
+      if (event.key !== "Tab" || !panelRef.current) return;
+
+      const focusableElements = [
+        ...panelRef.current.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), input, textarea, a[href], [tabindex="0"]',
+        ),
+      ];
+      const firstElement = focusableElements[0];
+      const lastElement = focusableElements[focusableElements.length - 1];
+      const activeElement = document.activeElement;
+      if (
+        event.shiftKey &&
+        (activeElement === firstElement || activeElement === panelRef.current)
+      ) {
+        event.preventDefault();
+        lastElement?.focus();
+      } else if (!event.shiftKey && activeElement === lastElement) {
+        event.preventDefault();
+        firstElement?.focus();
       }
     };
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.body.style.overflow = "";
-      document.removeEventListener("keydown", onKey);
-      previous?.focus();
+      document.removeEventListener("keydown", handleKeyDown);
+      previousFocus?.focus();
     };
   }, [onClose]);
-  async function replay() {
+  async function replay(): Promise<void> {
     setBusy(true);
     setError("");
     try {
       await post(`/api/v1/deliveries/${id}/replay`);
       await load();
       onChanged();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Replay failed");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Replay failed");
     } finally {
       setBusy(false);
     }
   }
+  const attempts = [...(detail?.attempts ?? [])].sort(
+    (first, second) => second.number - first.number,
+  );
+  const payloadJson = detail ? JSON.stringify(detail.event.payload, null, 2) : "";
+
   return (
     <div
       className="drawer-overlay"
@@ -102,7 +143,7 @@ export default function DeliveryDrawer({
         aria-modal="true"
         aria-labelledby="drawer-title"
         tabIndex={-1}
-        ref={panel}
+        ref={panelRef}
       >
         <header className="drawer-header">
           <span className="eyebrow">DELIVERY INSPECTOR</span>
@@ -184,66 +225,19 @@ export default function DeliveryDrawer({
                   </p>
                 ) : (
                   <ol className="attempt-timeline">
-                    {[...detail.attempts]
-                      .sort((a, b) => b.number - a.number)
-                      .map((attempt) => (
-                        <li key={attempt.id}>
-                          <span
-                            className={`attempt-dot ${attempt.status_code && attempt.status_code >= 200 && attempt.status_code < 300 ? "ok" : "bad"}`}
-                          >
-                            <Icon
-                              name={
-                                attempt.status_code &&
-                                attempt.status_code >= 200 &&
-                                attempt.status_code < 300
-                                  ? "check"
-                                  : "close"
-                              }
-                              size={12}
-                            />
-                          </span>
-                          <div className="attempt-content">
-                            <div className="attempt-heading">
-                              <b>
-                                Attempt{" "}
-                                {attempt.number.toString().padStart(2, "0")}
-                              </b>
-                              <span
-                                className={`http-code ${attempt.status_code && attempt.status_code >= 200 && attempt.status_code < 300 ? "ok" : "bad"}`}
-                              >
-                                {attempt.status_code || "ERROR"}
-                              </span>
-                              <span className="mono dim">
-                                {Math.round(attempt.duration_ms)} ms
-                              </span>
-                            </div>
-                            <p>{displayDate(attempt.started_at)}</p>
-                            {attempt.error && (
-                              <div className="attempt-error">
-                                {attempt.error}
-                              </div>
-                            )}
-                            {attempt.response_body && (
-                              <details>
-                                <summary>Response body</summary>
-                                <pre>{attempt.response_body}</pre>
-                              </details>
-                            )}
-                          </div>
-                        </li>
-                      ))}
+                    {attempts.map((attempt) => (
+                      <AttemptItem key={attempt.id} attempt={attempt} />
+                    ))}
                   </ol>
                 )}
               </section>
               <section className="drawer-section">
                 <div className="section-title">
                   <h3>Event payload</h3>
-                  <CopyButton
-                    value={JSON.stringify(detail.event.payload, null, 2)}
-                  />
+                  <CopyButton value={payloadJson} />
                 </div>
                 <pre className="code-block payload">
-                  {JSON.stringify(detail.event.payload, null, 2)}
+                  {payloadJson}
                 </pre>
                 <div className="payload-footnote">
                   <Icon name="key" size={13} />
