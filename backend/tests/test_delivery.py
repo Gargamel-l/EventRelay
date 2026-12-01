@@ -272,6 +272,56 @@ async def test_endpoint_rate_limit_does_not_block_another_endpoint_or_consume_at
     assert outbox.available_at == waiting.due_at and outbox.sent_at is None
 
 
+@pytest.mark.parametrize("delivery_status", ["pending", "retry"])
+@pytest.mark.parametrize("endpoint_busy", ["in_flight", "rate_limited"])
+async def test_busy_endpoint_defers_delivery_without_consuming_attempt(
+    harness, delivery_status, endpoint_busy,
+):
+    project, endpoint, _, first_delivery = await harness.pending()
+    if endpoint_busy == "in_flight":
+        assert await claim_delivery(harness.db, harness.settings, first_delivery["id"]) is not None
+
+    assert (await harness.publish(project["id"])).status_code == 202
+    deliveries = await harness.deliveries(project["id"])
+    delivery_id = next(item["id"] for item in deliveries if item["id"] != first_delivery["id"])
+    attempt_count = 1 if delivery_status == "retry" else 0
+    busy_until = time.time() + 60
+    async with harness.db.sessions() as session, session.begin():
+        await session.execute(
+            update(Endpoint).where(Endpoint.id == endpoint["id"]).values(next_slot_at=busy_until)
+        )
+        if endpoint_busy == "in_flight":
+            await session.execute(
+                update(Delivery)
+                .where(Delivery.id == first_delivery["id"])
+                .values(lease_until=busy_until)
+            )
+        await session.execute(
+            update(Delivery)
+            .where(Delivery.id == delivery_id)
+            .values(status=delivery_status, attempts=attempt_count, cycle_attempts=attempt_count)
+        )
+        await session.execute(
+            update(Outbox).where(Outbox.delivery_id == delivery_id).values(sent_at=time.time())
+        )
+
+    before_claim = time.time()
+    assert await claim_delivery(harness.db, harness.settings, delivery_id) is None
+    after_claim = time.time()
+
+    delivery, attempts, outbox = await state(harness.db, delivery_id)
+    assert delivery.status == delivery_status
+    assert delivery.attempts == delivery.cycle_attempts == attempt_count
+    assert delivery.claim_token is None and delivery.lease_until is None
+    assert attempts == []
+    assert outbox.sent_at is None and outbox.available_at == delivery.due_at
+    if endpoint_busy == "in_flight":
+        assert before_claim <= delivery.due_at <= after_claim + harness.settings.poll_interval
+        assert delivery.due_at < busy_until
+    else:
+        assert delivery.due_at == busy_until
+
+
 async def test_worker_revalidates_target_before_any_http_request(harness):
     _, _, _, delivery = await harness.pending()
     strict = harness.settings.model_copy(update={"allow_private_urls": False})

@@ -11,6 +11,7 @@ import asyncio
 import logging
 import signal
 import time
+from typing import TYPE_CHECKING
 
 import httpx
 from sqlalchemy import select
@@ -20,6 +21,9 @@ from .config import Settings
 from .db import Database
 from .delivery import process_one, recover_expired_leases
 from .models import Delivery
+
+if TYPE_CHECKING:
+    from aio_pika.abc import AbstractIncomingMessage
 
 __all__ = ["process_one", "recover_expired_leases", "run_worker"]
 log = logging.getLogger(__name__)
@@ -33,26 +37,40 @@ async def _pause(stop: asyncio.Event, seconds: float) -> None:
 
 
 async def _database_loop(
-    db: Database, settings: Settings, stop: asyncio.Event, client: httpx.AsyncClient,
+    db: Database,
+    settings: Settings,
+    stop: asyncio.Event,
+    client: httpx.AsyncClient,
 ) -> None:
     while not stop.is_set():
         try:
             await recover_expired_leases(db, settings)
             async with db.sessions() as session:
-                ids = list(await session.scalars(
-                    select(Delivery.id)
-                    .where(Delivery.status.in_(("pending", "retry")), Delivery.due_at <= time.time())
-                    .order_by(Delivery.due_at, Delivery.created_at)
-                    .limit(settings.worker_concurrency)
-                ))
-            if ids:
+                delivery_ids = list(
+                    await session.scalars(
+                        select(Delivery.id)
+                        .where(
+                            Delivery.status.in_(("pending", "retry")),
+                            Delivery.due_at <= time.time(),
+                        )
+                        .order_by(Delivery.due_at, Delivery.created_at)
+                        .limit(settings.worker_concurrency)
+                    )
+                )
+            if delivery_ids:
                 results = await asyncio.gather(
-                    *(process_one(db, settings, item, client) for item in ids),
+                    *(
+                        process_one(db, settings, delivery_id, client)
+                        for delivery_id in delivery_ids
+                    ),
                     return_exceptions=True,
                 )
                 for result in results:
                     if isinstance(result, BaseException):
-                        log.error("Delivery task failed; lease recovery will retry: %s", type(result).__name__)
+                        log.error(
+                            "Delivery task failed; lease recovery will retry: %s",
+                            type(result).__name__,
+                        )
                 # A short delay avoids spinning if every due item is contended.
                 await _pause(stop, min(0.05, settings.poll_interval))
                 continue
@@ -64,26 +82,33 @@ async def _database_loop(
 
 
 async def _rabbit_loop(
-    db: Database, settings: Settings, stop: asyncio.Event, client: httpx.AsyncClient,
+    db: Database,
+    settings: Settings,
+    stop: asyncio.Event,
+    client: httpx.AsyncClient,
 ) -> None:
     while not stop.is_set():
         broker = Broker(settings.rabbitmq_url, settings.worker_concurrency)
-        tasks: set[asyncio.Task] = set()
-        dispatcher: asyncio.Task | None = None
-        tag = None
+        consumer_tasks: set[asyncio.Task[None]] = set()
+        dispatcher: asyncio.Task[None] | None = None
+        consumer_tag: str | None = None
         try:
             await broker.open()
             dispatcher = asyncio.create_task(
-                outbox_loop(db, broker, stop, settings.poll_interval), name="outbox-dispatcher",
+                outbox_loop(db, broker, stop, settings.poll_interval),
+                name="outbox-dispatcher",
             )
 
-            async def handle(message, in_flight: set[asyncio.Task] = tasks) -> None:
+            async def handle(
+                message: AbstractIncomingMessage,
+                in_flight: set[asyncio.Task[None]] = consumer_tasks,
+            ) -> None:
                 task = asyncio.current_task()
                 if task is not None:
                     in_flight.add(task)
                 try:
-                    # The broker owns the wake-up until the durable state has
-                    # transitioned. A process crash before ack redelivers it.
+                    # Acknowledge only after the durable state transition so a
+                    # process crash redelivers the wake-up.
                     async with message.process(requeue=True, ignore_processed=True):
                         try:
                             delivery_id = message.body.decode("ascii")
@@ -97,13 +122,15 @@ async def _rabbit_loop(
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    log.error("Consumer task failed (%s); message will be requeued", type(exc).__name__)
+                    log.error(
+                        "Consumer task failed (%s); message will be requeued", type(exc).__name__
+                    )
                     await _pause(stop, min(1.0, settings.poll_interval))
                 finally:
                     if task is not None:
                         in_flight.discard(task)
 
-            tag = await broker.queue.consume(handle)
+            consumer_tag = await broker.queue.consume(handle)
             log.info("RabbitMQ worker ready concurrency=%s", settings.worker_concurrency)
             while not stop.is_set():
                 await recover_expired_leases(db, settings)
@@ -111,22 +138,22 @@ async def _rabbit_loop(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            # Broker client exceptions can include connection URLs. Keep
-            # credentials out of operator logs even on failed authentication.
+            # Broker exception messages can contain URLs with credentials.
             log.error("Worker connection failed (%s); reconnecting", type(exc).__name__)
             await _pause(stop, max(1.0, settings.poll_interval))
         finally:
-            if tag is not None and broker.queue is not None:
+            if consumer_tag is not None and broker.queue is not None:
                 try:
-                    await broker.queue.cancel(tag)
+                    await broker.queue.cancel(consumer_tag)
                 except Exception:
                     log.debug("Consumer already disconnected", exc_info=True)
             if dispatcher is not None:
                 dispatcher.cancel()
                 await asyncio.gather(dispatcher, return_exceptions=True)
-            if tasks:
+            if consumer_tasks:
                 _, pending = await asyncio.wait(
-                    tasks, timeout=settings.request_timeout * 2 + 5,
+                    consumer_tasks,
+                    timeout=settings.request_timeout * 2 + 5,
                 )
                 for task in pending:
                     task.cancel()
@@ -140,10 +167,14 @@ async def run_worker(db: Database, settings: Settings, stop: asyncio.Event) -> N
         max_keepalive_connections=settings.worker_concurrency,
     )
     async with httpx.AsyncClient(
-        timeout=settings.request_timeout, follow_redirects=False,
-        trust_env=False, limits=limits,
+        timeout=settings.request_timeout,
+        follow_redirects=False,
+        trust_env=False,
+        limits=limits,
     ) as client:
-        log.info("Starting worker transport=%s", "rabbitmq" if settings.rabbitmq_url else "database")
+        log.info(
+            "Starting worker transport=%s", "rabbitmq" if settings.rabbitmq_url else "database"
+        )
         if settings.rabbitmq_url:
             await _rabbit_loop(db, settings, stop, client)
         else:
