@@ -367,17 +367,52 @@ export type FormHandler = (event: FormEvent<HTMLFormElement>) => void;
 
 export function ActivityChart({ data }: { data: Activity[] }) {
   const [hover, setHover] = useState<number | null>(null);
-  const width = 780,
+  const container = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState({ width: 780, paddingLeft: 0 });
+  useEffect(() => {
+    const node = container.current;
+    if (!node) return;
+    function measure(contentWidth?: number) {
+      if (!node) return;
+      const style = window.getComputedStyle(node);
+      const paddingLeft = Number.parseFloat(style.paddingLeft) || 0;
+      const paddingRight = Number.parseFloat(style.paddingRight) || 0;
+      const measured = contentWidth ?? node.clientWidth - paddingLeft - paddingRight;
+      // A hidden panel may briefly have no width; its observer will measure
+      // again when visible, without collapsing the SVG coordinate system.
+      if (measured <= 0) return;
+      const width = Math.max(1, Math.floor(measured));
+      setLayout((previous) =>
+        previous.width === width && previous.paddingLeft === paddingLeft
+          ? previous
+          : { width, paddingLeft },
+      );
+    }
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (entry) measure(entry.contentRect.width);
+      });
+      observer.observe(node);
+      return () => observer.disconnect();
+    }
+    // Older browsers still get an initial measurement and resize updates.
+    const onResize = () => measure();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const width = layout.width,
     height = 190,
     top = 14,
     bottom = 164,
-    left = 2,
-    right = 746;
+    left = 2;
   const points = data.length ? data : [];
   const max = Math.max(
     4,
     ...points.map((p) => p.succeeded + p.failed + p.pending),
   );
+  const right = Math.max(left, width - Math.max(34, String(Math.round(max)).length * 7 + 8));
   const x = (i: number) =>
     left + (i / Math.max(1, points.length - 1)) * (right - left);
   const y = (v: number) => bottom - (v / max) * (bottom - top);
@@ -387,13 +422,37 @@ export function ActivityChart({ data }: { data: Activity[] }) {
     (sum, p) => sum + p.succeeded + p.failed + p.pending,
     0,
   );
+  const tickCount = Math.min(points.length, width < 420 ? 3 : width < 640 ? 4 : 5);
+  const ticks = Array.from({ length: tickCount }, (_, index) =>
+    Math.round((index / Math.max(1, tickCount - 1)) * (points.length - 1)),
+  );
+  const tooltipWidth = Math.min(280, width);
+  const tooltipLeft =
+    layout.paddingLeft +
+    Math.max(0, Math.min(x(hover ?? 0) - tooltipWidth / 2, width - tooltipWidth));
   return (
-    <div className="chart-wrap">
+    <div className="chart-wrap" ref={container}>
       <svg
         viewBox={`0 0 ${width} ${height}`}
+        height={height}
+        style={{ height }}
+        preserveAspectRatio="none"
         role="img"
         aria-label={`Delivery activity over the last 24 hours: ${total} deliveries`}
-        onMouseLeave={() => setHover(null)}
+        onPointerMove={(event) => {
+          if (!points.length) return;
+          const bounds = event.currentTarget.getBoundingClientRect();
+          const pointerX = ((event.clientX - bounds.left) / Math.max(1, bounds.width)) * width;
+          if (pointerX < left || pointerX > right) {
+            setHover(null);
+            return;
+          }
+          const index = Math.round(
+            ((pointerX - left) / Math.max(1, right - left)) * (points.length - 1),
+          );
+          setHover(Math.max(0, Math.min(points.length - 1, index)));
+        }}
+        onPointerLeave={() => setHover(null)}
       >
         <defs>
           <linearGradient id="success-fill" x1="0" y1="0" x2="0" y2="1">
@@ -444,12 +503,15 @@ export function ActivityChart({ data }: { data: Activity[] }) {
             {points.map((point, i) => (
               <rect
                 key={point.bucket}
-                x={x(i) - 16}
+                x={i === 0 ? left : (x(i - 1) + x(i)) / 2}
                 y={0}
-                width="32"
+                width={Math.max(
+                  1,
+                  (i === points.length - 1 ? right : (x(i) + x(i + 1)) / 2) -
+                    (i === 0 ? left : (x(i - 1) + x(i)) / 2),
+                )}
                 height={height}
                 fill="transparent"
-                onMouseEnter={() => setHover(i)}
               >
                 <title>
                   {new Date(point.bucket).toLocaleTimeString([], {
@@ -483,14 +545,14 @@ export function ActivityChart({ data }: { data: Activity[] }) {
             )}
           </>
         )}
-        {[0, 6, 12, 18, 23].map(
+        {ticks.map(
           (i) =>
             points[i] && (
               <text
                 key={i}
                 x={x(i)}
                 y={height - 3}
-                textAnchor={i === 0 ? "start" : i === 23 ? "end" : "middle"}
+                textAnchor={i === 0 ? "start" : i === points.length - 1 ? "end" : "middle"}
                 className="chart-axis"
               >
                 {new Date(points[i].bucket).toLocaleTimeString([], {
@@ -506,7 +568,17 @@ export function ActivityChart({ data }: { data: Activity[] }) {
         <div className="chart-zero">Your first event starts the story.</div>
       )}
       {hover !== null && points[hover] && total > 0 && (
-        <div className="chart-tooltip">
+        <div
+          className="chart-tooltip"
+          style={{
+            left: tooltipLeft,
+            right: "auto",
+            width: tooltipWidth,
+            maxWidth: "100%",
+            boxSizing: "border-box",
+            flexWrap: "wrap",
+          }}
+        >
           <span>
             {new Date(points[hover].bucket).toLocaleTimeString([], {
               hour: "2-digit",

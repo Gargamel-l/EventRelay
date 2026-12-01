@@ -683,94 +683,58 @@ function Login({
     }
   }
   return (
-    <div className="login-page">
-      <div className="login-decor" aria-hidden="true">
-        <svg viewBox="0 0 600 700">
-          <g fill="none" stroke="currentColor">
-            <rect x="100" y="180" width="400" height="350" rx="110" />
-            <rect x="145" y="225" width="310" height="260" rx="90" />
-            <path d="M0 355h235m130 0h235M300 0v290m0 130v280" />
-            <circle cx="300" cy="355" r="65" />
-            <circle cx="100" cy="355" r="9" />
-            <circle cx="500" cy="355" r="9" />
-            <circle cx="300" cy="180" r="9" />
-            <circle cx="300" cy="530" r="9" />
-          </g>
-          <path fill="#e6b96b" d="m303 312-37 47h29l-10 38 51-53h-32l14-32Z" />
-        </svg>
-      </div>
-      <div className="login-content">
-        <Logo />
-        <span className="eyebrow">RELIABLE BY DESIGN</span>
-        <h1>
-          Your events.
-          <br />
-          Their destination.
-          <br />
-          <em>Connected.</em>
-        </h1>
-        <p>
-          Inspect every attempt, recover from failures,
-          <br />
-          and keep your webhooks moving.
-        </p>
-        <div className="login-footnote">
-          <span className="live-dot" />
-          Built to handle the unexpected.
+    <main className="auth-page">
+      <section className="auth-card" aria-labelledby="auth-title">
+        <div className="auth-brand">
+          <Logo />
         </div>
-      </div>
-      <div className="login-form-area">
-        <div className="login-card">
-          <span className="small-key">
-            <Icon name="key" size={22} />
-          </span>
+        <header className="auth-heading">
           <span className="eyebrow">DELIVERY CONSOLE</span>
-          <h2>Welcome to your relay.</h2>
-          <p>Connect with the admin token configured on your server.</p>
-          <form onSubmit={(event) => void connect(event)}>
-            <label className="field-label" htmlFor="admin-token">
-              Admin token
-            </label>
-            <input
-              id="admin-token"
-              type="password"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              autoComplete="current-password"
-              placeholder="Enter your server admin token"
-              required
-              autoFocus
-            />
-            <FormError message={error} />
-            <button className="button primary login-submit" disabled={busy}>
-              {busy ? (
-                <span className="spinner" />
-              ) : (
-                <Icon name="arrow" size={17} />
-              )}{" "}
-              {busy ? "Connecting…" : "Open console"}
-            </button>
-          </form>
-          <div className="login-hint">
-            <Icon name="code" size={16} />
+          <h1 id="auth-title">Open your console.</h1>
+          <p>Use your server's admin token. No username is required.</p>
+        </header>
+        <form className="auth-form" onSubmit={(event) => void connect(event)}>
+          <label className="field-label" htmlFor="admin-token">
+            Admin token
+          </label>
+          <input
+            id="admin-token"
+            type="password"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            autoComplete="current-password"
+            placeholder="Enter your server admin token"
+            required
+            autoFocus
+          />
+          <FormError message={error} />
+          <button className="button primary auth-submit" disabled={busy}>
+            <span>{busy ? "Connecting…" : "Open console"}</span>
+            {busy ? (
+              <span className="spinner" />
+            ) : (
+              <Icon name="arrow" size={17} />
+            )}
+          </button>
+        </form>
+        <div className="auth-help">
+          <Icon name="code" size={17} />
+          <div>
+            <strong>Find your local token</strong>
             <p>
-              Local setup?
-              <br />
-              <span>
-                Use the value of <code>EVENTRELAY_ADMIN_TOKEN</code> from your
-                server environment.
-              </span>
+              Copy the value after <code>Admin token:</code> in the terminal
+              where you started EventRelay. Use the token from your latest
+              launch.
             </p>
           </div>
-          <span className="session-note">
-            Stored for this browser tab’s session only.
-          </span>
         </div>
-        <span className="login-version">
-          EVENTRELAY / OPEN SOURCE DELIVERY INFRASTRUCTURE
-        </span>
-      </div>
-    </div>
+        <p className="auth-session">
+          <Icon name="key" size={13} />
+          Stored only for this browser tab's session.
+        </p>
+      </section>
+      <p className="auth-footer">EventRelay · reliable event delivery</p>
+    </main>
   );
 }
 
