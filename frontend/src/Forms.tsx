@@ -2,7 +2,13 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { post } from "./api";
 import { CopyButton, FormError, FormFooter, Icon, Modal } from "./components";
-import type { Endpoint, Project, RelayEvent } from "./types";
+import type {
+  Endpoint,
+  EndpointCreateResponse,
+  EventPublishResponse,
+  Project,
+  ProjectCreateResponse,
+} from "./types";
 
 export function ProjectForm({
   onClose,
@@ -14,18 +20,18 @@ export function ProjectForm({
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setBusy(true);
     setError("");
     try {
-      const project = await post<Project & { api_key: string }>(
+      const project = await post<ProjectCreateResponse>(
         "/api/v1/projects",
         { name: name.trim() },
       );
       onCreated(project, project.api_key);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not create project");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not create project");
       setBusy(false);
     }
   }
@@ -69,31 +75,31 @@ export function EndpointForm({
 }) {
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
-  const [events, setEvents] = useState("*");
-  const [rate, setRate] = useState(5);
+  const [eventTypes, setEventTypes] = useState("*");
+  const [rateLimit, setRateLimit] = useState(5);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setBusy(true);
     setError("");
     try {
-      const endpoint = await post<Endpoint & { secret: string }>(
+      const endpoint = await post<EndpointCreateResponse>(
         "/api/v1/endpoints",
         {
           project_id: projectId,
           name: name.trim(),
           url: url.trim(),
-          event_types: events
+          event_types: eventTypes
             .split(",")
-            .map((s) => s.trim())
+            .map((eventType) => eventType.trim())
             .filter(Boolean),
-          rate_limit_per_second: rate,
+          rate_limit_per_second: rateLimit,
         },
       );
       onCreated(endpoint, endpoint.secret);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not create endpoint");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not create endpoint");
       setBusy(false);
     }
   }
@@ -138,8 +144,8 @@ export function EndpointForm({
             </label>
             <input
               id="endpoint-events"
-              value={events}
-              onChange={(e) => setEvents(e.target.value)}
+              value={eventTypes}
+              onChange={(e) => setEventTypes(e.target.value)}
               required
               placeholder="order.created, order.updated"
             />
@@ -154,8 +160,8 @@ export function EndpointForm({
               type="number"
               min="1"
               max="1000"
-              value={rate}
-              onChange={(e) => setRate(Number(e.target.value))}
+              value={rateLimit}
+              onChange={(e) => setRateLimit(Number(e.target.value))}
               required
             />
             <p className="field-hint">Applied independently per endpoint.</p>
@@ -183,10 +189,10 @@ export function EventForm({
   const [payload, setPayload] = useState(
     '{\n  "order_id": "ord_1042",\n  "amount": 2490,\n  "currency": "RUB"\n}',
   );
-  const [idempotency, setIdempotency] = useState("");
+  const [idempotencyKey, setIdempotencyKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setError("");
     let parsed: unknown;
@@ -204,23 +210,19 @@ export function EventForm({
     }
     setBusy(true);
     try {
-      const result = await post<{
-        event: RelayEvent;
-        deliveries: number;
-        duplicate: boolean;
-      }>("/api/v1/events", {
+      const result = await post<EventPublishResponse>("/api/v1/events", {
         project_id: projectId,
         event_type: eventType.trim(),
         payload: parsed,
-        ...(idempotency.trim() ? { idempotency_key: idempotency.trim() } : {}),
+        ...(idempotencyKey.trim() ? { idempotency_key: idempotencyKey.trim() } : {}),
       });
       onCreated(
         result.duplicate
           ? "Existing event returned — no duplicate delivery created."
           : `Event accepted. ${result.deliveries} ${result.deliveries === 1 ? "delivery" : "deliveries"} queued.`,
       );
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not publish event");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not publish event");
       setBusy(false);
     }
   }
@@ -257,8 +259,8 @@ export function EventForm({
             </label>
             <input
               id="idempotency"
-              value={idempotency}
-              onChange={(e) => setIdempotency(e.target.value)}
+              value={idempotencyKey}
+              onChange={(e) => setIdempotencyKey(e.target.value)}
               placeholder="e.g. order-1042-created"
               maxLength={128}
             />

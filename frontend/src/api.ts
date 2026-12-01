@@ -1,11 +1,12 @@
 const TOKEN_KEY = "eventrelay.adminToken";
-export function getToken() {
+
+export function getToken(): string {
   return sessionStorage.getItem(TOKEN_KEY) || "";
 }
-export function saveToken(token: string) {
+export function saveToken(token: string): void {
   sessionStorage.setItem(TOKEN_KEY, token);
 }
-export function removeToken() {
+export function removeToken(): void {
   sessionStorage.removeItem(TOKEN_KEY);
 }
 
@@ -21,35 +22,39 @@ export class ApiError extends Error {
 export async function api<T>(
   path: string,
   options: RequestInit = {},
-  token = getToken(),
+  token: string = getToken(),
 ): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set("X-Admin-Token", token);
-  if (options.body) headers.set("Content-Type", "application/json");
+  if (options.body) {
+    headers.set("Content-Type", "application/json");
+  }
   const response = await fetch(path, { ...options, headers });
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
     try {
-      const body = await response.json();
-      if (typeof body.detail === "string") message = body.detail;
-      else if (Array.isArray(body.detail))
-        message = body.detail.map((v: { msg: string }) => v.msg).join("; ");
-    } catch {
-      /* retain HTTP status */
-    }
+      const errorBody = await response.json();
+      if (typeof errorBody.detail === "string") {
+        message = errorBody.detail;
+      } else if (Array.isArray(errorBody.detail)) {
+        message = errorBody.detail
+          .map((detail: { msg: string }) => detail.msg)
+          .join("; ");
+      }
+    } catch {}
     throw new ApiError(response.status, message);
   }
   return response.json() as Promise<T>;
 }
 
-export function post<T>(path: string, body?: unknown) {
+export function post<T>(path: string, body?: unknown): Promise<T> {
   return api<T>(path, {
     method: "POST",
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 }
 
-export function relativeTime(value?: string) {
+export function relativeTime(value?: string): string {
   if (!value) return "—";
   const seconds = Math.max(
     0,
@@ -65,7 +70,7 @@ export function relativeTime(value?: string) {
   });
 }
 
-export function displayDate(value: string) {
+export function displayDate(value: string): string {
   return new Date(value).toLocaleString(undefined, {
     month: "short",
     day: "numeric",

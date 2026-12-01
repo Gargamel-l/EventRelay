@@ -20,11 +20,14 @@ import {
 } from "./Forms";
 import type {
   Delivery,
+  DemoBurstResponse,
+  DemoSeedResponse,
   Endpoint,
   Overview,
   Page,
   Project,
   ReceiverMode,
+  ReceiverState,
   Session,
   Status,
 } from "./types";
@@ -181,7 +184,7 @@ export default function App() {
           setError("");
         }
         if (session?.demo_mode) {
-          const mode = await api<{ mode: ReceiverMode }>(
+          const mode = await api<ReceiverState>(
             "/api/v1/demo/receiver",
             { signal: controller.signal },
           );
@@ -217,7 +220,7 @@ export default function App() {
   async function seedDemo() {
     setDemoBusy(true);
     try {
-      const result = await post<{ project_id: string; message: string }>(
+      const result = await post<DemoSeedResponse>(
         "/api/v1/demo/seed",
       );
       const values = await api<Project[]>("/api/v1/projects");
@@ -235,7 +238,7 @@ export default function App() {
     if (!projectId) return;
     setDemoBusy(true);
     try {
-      const result = await post<{ created: number }>("/api/v1/demo/burst", {
+      const result = await post<DemoBurstResponse>("/api/v1/demo/burst", {
         project_id: projectId,
         count: 20,
       });
@@ -252,7 +255,7 @@ export default function App() {
   async function changeMode(mode: ReceiverMode) {
     setDemoBusy(true);
     try {
-      await post("/api/v1/demo/receiver", { mode });
+      await post<ReceiverState>("/api/v1/demo/receiver", { mode });
       setReceiverMode(mode);
       notify(
         mode === "healthy"
