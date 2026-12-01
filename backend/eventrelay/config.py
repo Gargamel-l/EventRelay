@@ -5,7 +5,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="EVENTRELAY_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="EVENTRELAY_",
+        env_file=".env",
+        extra="ignore",
+    )
 
     database_url: str = "sqlite+aiosqlite:///./eventrelay.db"
     rabbitmq_url: str = ""
@@ -28,6 +32,7 @@ class Settings(BaseSettings):
     @classmethod
     def validate_token(cls, value: str) -> str:
         if value and len(value) < 24:
-            raise ValueError("EVENTRELAY_ADMIN_TOKEN must contain at least 24 characters")
+            raise ValueError(
+                "EVENTRELAY_ADMIN_TOKEN must contain at least 24 characters"
+            )
         return value
-
