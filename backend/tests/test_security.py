@@ -10,14 +10,27 @@ from eventrelay.security import validate_target
 pytestmark = pytest.mark.anyio
 
 
-@pytest.mark.parametrize("url", [
-    "http://127.0.0.1/hook", "http://10.1.2.3/hook", "http://172.16.0.1/hook",
-    "http://192.168.1.1/hook", "http://169.254.169.254/latest/meta-data/",
-    "http://localhost/hook", "http://localhost.localdomain/hook", "http://[::1]/hook",
-    "http://[::ffff:127.0.0.1]/hook", "http://0.0.0.0/hook", "http://224.0.0.1/hook",
-    "file:///etc/passwd", "ftp://93.184.216.34/hook", "http://user:pass@93.184.216.34/hook",
-    "http://93.184.216.34/hook#fragment", "http://93.184.216.34:99999/hook",
-])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1/hook",
+        "http://10.1.2.3/hook",
+        "http://172.16.0.1/hook",
+        "http://192.168.1.1/hook",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost/hook",
+        "http://localhost.localdomain/hook",
+        "http://[::1]/hook",
+        "http://[::ffff:127.0.0.1]/hook",
+        "http://0.0.0.0/hook",
+        "http://224.0.0.1/hook",
+        "file:///etc/passwd",
+        "ftp://93.184.216.34/hook",
+        "http://user:pass@93.184.216.34/hook",
+        "http://93.184.216.34/hook#fragment",
+        "http://93.184.216.34:99999/hook",
+    ],
+)
 async def test_private_reserved_and_unsupported_targets_are_rejected(url):
     with pytest.raises(ValueError):
         await validate_target(url, allow_private=False)
@@ -55,8 +68,13 @@ async def test_registration_rejects_private_target_in_strict_mode(harness_factor
     async with harness_factory(allow_private_urls=False) as harness:
         project = await harness.project()
         response = await harness.client.post(
-            "/api/v1/endpoints", headers=harness.admin,
-            json={"project_id": project["id"], "name": "Metadata", "url": "http://169.254.169.254/"},
+            "/api/v1/endpoints",
+            headers=harness.admin,
+            json={
+                "project_id": project["id"],
+                "name": "Metadata",
+                "url": "http://169.254.169.254/",
+            },
         )
         assert response.status_code == 422 and "blocked" in response.json()["detail"]
 

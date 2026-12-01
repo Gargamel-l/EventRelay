@@ -14,9 +14,7 @@ class Database:
         if is_sqlite:
             engine_options["connect_args"] = {"timeout": 30}
 
-        self.engine = create_async_engine(
-            settings.database_url, **engine_options
-        )
+        self.engine = create_async_engine(settings.database_url, **engine_options)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         if is_sqlite:
 

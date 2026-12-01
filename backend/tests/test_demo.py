@@ -1,4 +1,4 @@
-"""The demo exercises genuine signed HTTP attempts and durable receiver modes."""
+"""Demo event delivery and receiver modes."""
 
 import hashlib
 import hmac
@@ -33,12 +33,12 @@ async def make_due(demo, delivery_id):
     async with demo.db.sessions() as session, session.begin():
         row = await session.get(Delivery, delivery_id)
         row.due_at = time.time() - 1
-        await session.execute(update(Endpoint).where(Endpoint.id == row.endpoint_id).values(
-            next_slot_at=0
-        ))
-        await session.execute(update(Outbox).where(Outbox.delivery_id == row.id).values(
-            available_at=row.due_at
-        ))
+        await session.execute(
+            update(Endpoint).where(Endpoint.id == row.endpoint_id).values(next_slot_at=0)
+        )
+        await session.execute(
+            update(Outbox).where(Outbox.delivery_id == row.id).values(available_at=row.due_at)
+        )
 
 
 async def test_seed_is_idempotent_and_does_not_invent_delivery_history(demo):
@@ -54,9 +54,11 @@ async def test_seed_is_idempotent_and_does_not_invent_delivery_history(demo):
         assert await session.scalar(select(func.count()).select_from(Attempt)) == 0
         rows = (await session.scalars(select(Delivery))).all()
         assert len(rows) == 6 and all(row.status == "pending" and row.attempts == 0 for row in rows)
-    overview = (await demo.client.get(
-        "/api/v1/overview", headers=demo.admin, params={"project_id": first["project_id"]}
-    )).json()
+    overview = (
+        await demo.client.get(
+            "/api/v1/overview", headers=demo.admin, params={"project_id": first["project_id"]}
+        )
+    ).json()
     assert overview["totals"]["pending"] == 6
     assert overview["totals"]["succeeded"] == overview["totals"]["dead"] == 0
 
@@ -67,9 +69,9 @@ async def test_worker_calls_real_signed_demo_receiver_and_recovers_after_failure
     healthy_id, recovering_id = rows[0]["id"], rows[1]["id"]
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=demo.app)) as receiver:
         assert await process_one(demo.db, demo.settings, healthy_id, receiver)
-        detail = (await demo.client.get(
-            f"/api/v1/deliveries/{healthy_id}", headers=demo.admin
-        )).json()
+        detail = (
+            await demo.client.get(f"/api/v1/deliveries/{healthy_id}", headers=demo.admin)
+        ).json()
         assert detail["delivery"]["status"] == "succeeded"
         assert detail["attempts"][0]["status_code"] == 200
         assert json.loads(detail["attempts"][0]["response_body"])["accepted"] is True
@@ -78,14 +80,14 @@ async def test_worker_calls_real_signed_demo_receiver_and_recovers_after_failure
             "/api/v1/demo/receiver", headers=demo.admin, json={"mode": "failing"}
         )
         assert response.status_code == 200
-        assert (await demo.client.get(
-            "/api/v1/demo/receiver", headers=demo.admin
-        )).json() == {"mode": "failing"}
+        assert (await demo.client.get("/api/v1/demo/receiver", headers=demo.admin)).json() == {
+            "mode": "failing"
+        }
         await make_due(demo, recovering_id)
         assert await process_one(demo.db, demo.settings, recovering_id, receiver)
-        detail = (await demo.client.get(
-            f"/api/v1/deliveries/{recovering_id}", headers=demo.admin
-        )).json()
+        detail = (
+            await demo.client.get(f"/api/v1/deliveries/{recovering_id}", headers=demo.admin)
+        ).json()
         assert detail["delivery"]["status"] == "retry"
         assert [attempt["status_code"] for attempt in detail["attempts"]] == [503]
 
@@ -94,9 +96,9 @@ async def test_worker_calls_real_signed_demo_receiver_and_recovers_after_failure
         )
         await make_due(demo, recovering_id)
         assert await process_one(demo.db, demo.settings, recovering_id, receiver)
-    detail = (await demo.client.get(
-        f"/api/v1/deliveries/{recovering_id}", headers=demo.admin
-    )).json()
+    detail = (
+        await demo.client.get(f"/api/v1/deliveries/{recovering_id}", headers=demo.admin)
+    ).json()
     assert detail["delivery"]["status"] == "succeeded"
     assert [attempt["status_code"] for attempt in detail["attempts"]] == [503, 200]
     async with demo.db.sessions() as session:
@@ -112,30 +114,46 @@ async def test_demo_receiver_rejects_tampered_body_and_stale_or_invalid_timestam
     body = json.dumps({"id": row["event_id"], "payload": {"message": "original"}}).encode()
 
     def headers(timestamp):
-        signature = "v1=" + hmac.new(
-            secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256
-        ).hexdigest()
+        signature = (
+            "v1="
+            + hmac.new(
+                secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256
+            ).hexdigest()
+        )
         return {
-            "Content-Type": "application/json", "X-EventRelay-Id": row["event_id"],
+            "Content-Type": "application/json",
+            "X-EventRelay-Id": row["event_id"],
             "X-EventRelay-Endpoint": endpoint.id,
-            "X-EventRelay-Timestamp": timestamp, "X-EventRelay-Signature": signature,
+            "X-EventRelay-Timestamp": timestamp,
+            "X-EventRelay-Signature": signature,
         }
 
     valid_headers = headers(str(int(time.time())))
-    assert (await demo.client.post(
-        "/demo/receiver", headers=valid_headers, content=body
-    )).status_code == 200
-    assert (await demo.client.post(
-        "/demo/receiver", headers=valid_headers, content=body.replace(b"original", b"tampered")
-    )).status_code == 401
-    assert (await demo.client.post(
-        "/demo/receiver", headers={**valid_headers, "X-EventRelay-Signature": "invalid"},
-        content=body,
-    )).status_code == 401
-    for timestamp in [str(int(time.time()) - 601), str(int(time.time()) + 601), "nan", "inf", "invalid"]:
-        assert (await demo.client.post(
-            "/demo/receiver", headers=headers(timestamp), content=body
-        )).status_code == 401
+    assert (
+        await demo.client.post("/demo/receiver", headers=valid_headers, content=body)
+    ).status_code == 200
+    assert (
+        await demo.client.post(
+            "/demo/receiver", headers=valid_headers, content=body.replace(b"original", b"tampered")
+        )
+    ).status_code == 401
+    assert (
+        await demo.client.post(
+            "/demo/receiver",
+            headers={**valid_headers, "X-EventRelay-Signature": "invalid"},
+            content=body,
+        )
+    ).status_code == 401
+    for timestamp in [
+        str(int(time.time()) - 601),
+        str(int(time.time()) + 601),
+        "nan",
+        "inf",
+        "invalid",
+    ]:
+        assert (
+            await demo.client.post("/demo/receiver", headers=headers(timestamp), content=body)
+        ).status_code == 401
 
 
 async def test_burst_cycles_event_types_and_preserves_sequence(demo):

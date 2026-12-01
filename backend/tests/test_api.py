@@ -1,4 +1,4 @@
-"""Exercise the acceptance boundary, rather than only testing serializers."""
+"""API authentication, event acceptance and operational responses."""
 
 import asyncio
 
@@ -23,7 +23,8 @@ async def test_operational_routes_require_admin(harness, route):
 async def test_health_is_public_and_empty_overview_is_real(harness):
     assert (await harness.client.get("/health/live")).json() == {"status": "ok"}
     assert (await harness.client.get("/health/ready")).json() == {
-        "status": "ok", "transport": "database"
+        "status": "ok",
+        "transport": "database",
     }
     overview = (await harness.client.get("/api/v1/overview", headers=harness.admin)).json()
     assert overview["totals"]["events"] == overview["totals"]["deliveries"] == 0
@@ -66,13 +67,17 @@ async def test_idempotency_is_canonical_and_scoped_to_project(harness):
     assert accepted.json()["duplicate"] is False and duplicate.json()["duplicate"] is True
     assert accepted.json()["event"]["id"] == duplicate.json()["event"]["id"]
     assert duplicate.json()["deliveries"] == 1
-    assert (await harness.publish(
-        first["id"], payload={"a": 2}, idempotency_key="order-key"
-    )).status_code == 409
-    assert (await harness.publish(
-        first["id"], event_type="order.cancelled", payload={"a": 1, "b": {"x": 2}},
-        idempotency_key="order-key",
-    )).status_code == 409
+    assert (
+        await harness.publish(first["id"], payload={"a": 2}, idempotency_key="order-key")
+    ).status_code == 409
+    assert (
+        await harness.publish(
+            first["id"],
+            event_type="order.cancelled",
+            payload={"a": 1, "b": {"x": 2}},
+            idempotency_key="order-key",
+        )
+    ).status_code == 409
     assert (await harness.publish(second["id"], idempotency_key="order-key")).status_code == 202
     async with harness.db.sessions() as session:
         assert await session.scalar(select(func.count()).select_from(Event)) == 2
@@ -83,10 +88,12 @@ async def test_idempotency_is_canonical_and_scoped_to_project(harness):
 async def test_concurrent_idempotency_creates_one_event_and_one_fanout(harness):
     project = await harness.project()
     await harness.endpoint(project["id"])
-    results = await asyncio.gather(*(
-        harness.publish(project["id"], idempotency_key="same-concurrent-request")
-        for _ in range(6)
-    ))
+    results = await asyncio.gather(
+        *(
+            harness.publish(project["id"], idempotency_key="same-concurrent-request")
+            for _ in range(6)
+        )
+    )
     assert sorted(response.status_code for response in results) == [200] * 5 + [202]
     assert len({response.json()["event"]["id"] for response in results}) == 1
     async with harness.db.sessions() as session:
@@ -146,23 +153,36 @@ async def test_header_idempotency_validation_and_payload_limit(harness):
     project = await harness.project()
     body = {"project_id": project["id"], "event_type": "order.created", "payload": {}}
     headers = {**harness.admin, "Idempotency-Key": "from-header"}
-    assert (await harness.client.post("/api/v1/events", headers=headers, json=body)).status_code == 202
-    assert (await harness.client.post("/api/v1/events", headers=headers, json=body)).status_code == 200
-    assert (await harness.client.post(
-        "/api/v1/events", headers=headers, json={**body, "idempotency_key": "different"}
-    )).status_code == 422
-    assert (await harness.client.post(
-        "/api/v1/events", headers=harness.admin,
-        json={**body, "payload": {"text": "x" * (256 * 1024)}},
-    )).status_code == 413
+    assert (
+        await harness.client.post("/api/v1/events", headers=headers, json=body)
+    ).status_code == 202
+    assert (
+        await harness.client.post("/api/v1/events", headers=headers, json=body)
+    ).status_code == 200
+    assert (
+        await harness.client.post(
+            "/api/v1/events", headers=headers, json={**body, "idempotency_key": "different"}
+        )
+    ).status_code == 422
+    assert (
+        await harness.client.post(
+            "/api/v1/events",
+            headers=harness.admin,
+            json={**body, "payload": {"text": "x" * (256 * 1024)}},
+        )
+    ).status_code == 413
 
 
 async def test_active_delivery_cannot_be_replayed_and_demo_is_explicit(harness):
     _, _, _, delivery = await harness.pending()
-    assert (await harness.client.post(
-        f"/api/v1/deliveries/{delivery['id']}/replay", headers=harness.admin
-    )).status_code == 409
-    assert (await harness.client.post("/api/v1/demo/seed", headers=harness.admin)).status_code == 404
+    assert (
+        await harness.client.post(
+            f"/api/v1/deliveries/{delivery['id']}/replay", headers=harness.admin
+        )
+    ).status_code == 409
+    assert (
+        await harness.client.post("/api/v1/demo/seed", headers=harness.admin)
+    ).status_code == 404
     assert (await harness.client.post("/demo/receiver", json={})).status_code == 404
 
 

@@ -32,7 +32,5 @@ class Settings(BaseSettings):
     @classmethod
     def validate_token(cls, value: str) -> str:
         if value and len(value) < 24:
-            raise ValueError(
-                "EVENTRELAY_ADMIN_TOKEN must contain at least 24 characters"
-            )
+            raise ValueError("EVENTRELAY_ADMIN_TOKEN must contain at least 24 characters")
         return value

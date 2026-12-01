@@ -33,9 +33,7 @@ class Base(DeclarativeBase):
 class Project(Base):
     __tablename__ = "projects"
 
-    id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, default=new_id
-    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(120))
     api_key_hash: Mapped[str] = mapped_column(String(64), unique=True)
     created_at: Mapped[float] = mapped_column(Float, default=utcnow)
@@ -44,12 +42,8 @@ class Project(Base):
 class Endpoint(Base):
     __tablename__ = "endpoints"
 
-    id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, default=new_id
-    )
-    project_id: Mapped[str] = mapped_column(
-        ForeignKey("projects.id"), index=True
-    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
     name: Mapped[str] = mapped_column(String(120))
     url: Mapped[str] = mapped_column(String(2048))
     secret: Mapped[str] = mapped_column(String(128))
@@ -62,18 +56,10 @@ class Endpoint(Base):
 
 class Event(Base):
     __tablename__ = "events"
-    __table_args__ = (
-        UniqueConstraint(
-            "project_id", "idempotency_key", name="uq_project_idem"
-        ),
-    )
+    __table_args__ = (UniqueConstraint("project_id", "idempotency_key", name="uq_project_idem"),)
 
-    id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, default=new_id
-    )
-    project_id: Mapped[str] = mapped_column(
-        ForeignKey("projects.id"), index=True
-    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
     event_type: Mapped[str] = mapped_column(String(120))
     payload: Mapped[dict[str, Any]] = mapped_column(JSON)
     idempotency_key: Mapped[str | None] = mapped_column(String(128))
@@ -89,16 +75,10 @@ class Delivery(Base):
         Index("ix_deliveries_lease", "status", "lease_until"),
     )
 
-    id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, default=new_id
-    )
-    project_id: Mapped[str] = mapped_column(
-        ForeignKey("projects.id"), index=True
-    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
     event_id: Mapped[str] = mapped_column(ForeignKey("events.id"), index=True)
-    endpoint_id: Mapped[str] = mapped_column(
-        ForeignKey("endpoints.id"), index=True
-    )
+    endpoint_id: Mapped[str] = mapped_column(ForeignKey("endpoints.id"), index=True)
     status: Mapped[str] = mapped_column(String(16), default="pending")
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     cycle_attempts: Mapped[int] = mapped_column(Integer, default=0)
@@ -114,16 +94,10 @@ class Delivery(Base):
 
 class Attempt(Base):
     __tablename__ = "attempts"
-    __table_args__ = (
-        UniqueConstraint("delivery_id", "number", name="uq_delivery_attempt"),
-    )
+    __table_args__ = (UniqueConstraint("delivery_id", "number", name="uq_delivery_attempt"),)
 
-    id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, default=new_id
-    )
-    delivery_id: Mapped[str] = mapped_column(
-        ForeignKey("deliveries.id"), index=True
-    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    delivery_id: Mapped[str] = mapped_column(ForeignKey("deliveries.id"), index=True)
     number: Mapped[int] = mapped_column(Integer)
     status_code: Mapped[int | None] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(Text)
@@ -135,16 +109,10 @@ class Attempt(Base):
 
 class Outbox(Base):
     __tablename__ = "outbox"
-    __table_args__ = (
-        Index("ix_outbox_unsent_due", "sent_at", "available_at"),
-    )
+    __table_args__ = (Index("ix_outbox_unsent_due", "sent_at", "available_at"),)
 
-    id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, default=new_id
-    )
-    delivery_id: Mapped[str] = mapped_column(
-        ForeignKey("deliveries.id"), unique=True
-    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    delivery_id: Mapped[str] = mapped_column(ForeignKey("deliveries.id"), unique=True)
     available_at: Mapped[float] = mapped_column(Float, default=utcnow)
     sent_at: Mapped[float | None] = mapped_column(Float)
 
@@ -152,7 +120,5 @@ class Outbox(Base):
 class DemoState(Base):
     __tablename__ = "demo_state"
 
-    id: Mapped[str] = mapped_column(
-        String(32), primary_key=True, default="receiver"
-    )
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="receiver")
     mode: Mapped[str] = mapped_column(String(16), default="healthy")

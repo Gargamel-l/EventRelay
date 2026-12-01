@@ -17,9 +17,7 @@ class EndpointCreate(InputModel):
     project_id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=100)
     url: str = Field(min_length=8, max_length=2048)
-    event_types: list[str] = Field(
-        default_factory=lambda: ["*"], min_length=1, max_length=30
-    )
+    event_types: list[str] = Field(default_factory=lambda: ["*"], min_length=1, max_length=30)
     rate_limit_per_second: int = Field(default=5, ge=1, le=100)
 
     @field_validator("event_types")
@@ -38,13 +36,9 @@ class EndpointPatch(InputModel):
 
 class EventCreate(InputModel):
     project_id: str = Field(min_length=1, max_length=64)
-    event_type: str = Field(
-        min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_.-]+$"
-    )
+    event_type: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_.-]+$")
     payload: dict[str, Any] = Field(default_factory=dict)
-    idempotency_key: str | None = Field(
-        default=None, min_length=1, max_length=128
-    )
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class DemoBurst(InputModel):

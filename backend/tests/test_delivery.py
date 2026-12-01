@@ -30,7 +30,8 @@ async def force_due(db, delivery_id):
         endpoint = await session.get(Endpoint, delivery.endpoint_id)
         endpoint.next_slot_at = 0
         await session.execute(
-            update(Outbox).where(Outbox.delivery_id == delivery_id)
+            update(Outbox)
+            .where(Outbox.delivery_id == delivery_id)
             .values(available_at=delivery.due_at)
         )
 
@@ -38,9 +39,11 @@ async def force_due(db, delivery_id):
 async def state(db, delivery_id):
     async with db.sessions() as session:
         delivery = await session.get(Delivery, delivery_id)
-        attempts = (await session.scalars(
-            select(Attempt).where(Attempt.delivery_id == delivery_id).order_by(Attempt.number)
-        )).all()
+        attempts = (
+            await session.scalars(
+                select(Attempt).where(Attempt.delivery_id == delivery_id).order_by(Attempt.number)
+            )
+        ).all()
         outbox = await session.scalar(select(Outbox).where(Outbox.delivery_id == delivery_id))
         return delivery, attempts, outbox
 
@@ -65,9 +68,12 @@ async def test_success_signs_exact_utf8_payload_and_cannot_be_sent_again(harness
     assert len(requests) == 1
     request = requests[0]
     timestamp = request.headers["X-EventRelay-Timestamp"]
-    expected = "v1=" + hmac.new(
-        endpoint["secret"].encode(), timestamp.encode() + b"." + request.content, hashlib.sha256
-    ).hexdigest()
+    expected = (
+        "v1="
+        + hmac.new(
+            endpoint["secret"].encode(), timestamp.encode() + b"." + request.content, hashlib.sha256
+        ).hexdigest()
+    )
     assert hmac.compare_digest(request.headers["X-EventRelay-Signature"], expected)
     assert request.headers["X-EventRelay-Id"] == event["id"]
     assert request.headers["X-EventRelay-Delivery"] == delivery["id"]
@@ -83,26 +89,28 @@ async def test_success_signs_exact_utf8_payload_and_cannot_be_sent_again(harness
 async def test_failure_retry_success_updates_schedule_and_preserves_attempt_history(harness):
     _, _, _, delivery = await harness.pending()
     responses = iter([503, 200])
-    async with httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(next(responses), text="receiver response")
-    )) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(next(responses), text="receiver response")
+        )
+    ) as client:
         before = time.time()
         assert await process_one(harness.db, harness.settings, delivery["id"], client)
         current, attempts, outbox = await state(harness.db, delivery["id"])
         assert current.status == "retry" and current.attempts == 1
         assert current.due_at > before and outbox.available_at == current.due_at
         assert outbox.sent_at is None and attempts[0].status_code == 503
-        # A duplicate wakeup before due_at must not burn another attempt.
-        # Set an unambiguously future schedule: reading durable state can itself
-        # take longer than the deliberately short retry backoff on a slow host.
+        # A future schedule prevents another attempt even on a slow test host.
         future = time.time() + 60
         async with harness.db.sessions() as session, session.begin():
-            await session.execute(update(Delivery).where(Delivery.id == delivery["id"]).values(
-                due_at=future
-            ))
-            await session.execute(update(Outbox).where(Outbox.delivery_id == delivery["id"]).values(
-                available_at=future
-            ))
+            await session.execute(
+                update(Delivery).where(Delivery.id == delivery["id"]).values(due_at=future)
+            )
+            await session.execute(
+                update(Outbox)
+                .where(Outbox.delivery_id == delivery["id"])
+                .values(available_at=future)
+            )
         assert not await process_one(harness.db, harness.settings, delivery["id"], client)
         await force_due(harness.db, delivery["id"])
         assert await process_one(harness.db, harness.settings, delivery["id"], client)
@@ -114,9 +122,9 @@ async def test_failure_retry_success_updates_schedule_and_preserves_attempt_hist
 
 async def test_exhausted_budget_dead_letter_replay_gets_fresh_budget(harness):
     _, _, _, delivery = await harness.pending()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(503)
-    )) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503))
+    ) as client:
         for _ in range(harness.settings.max_attempts):
             await force_due(harness.db, delivery["id"])
             assert await process_one(harness.db, harness.settings, delivery["id"], client)
@@ -134,9 +142,9 @@ async def test_exhausted_budget_dead_letter_replay_gets_fresh_budget(harness):
         assert await process_one(harness.db, harness.settings, delivery["id"], client)
         current, _, _ = await state(harness.db, delivery["id"])
         assert current.status == "retry" and current.cycle_attempts == 1
-    async with httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(200)
-    )) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200))
+    ) as client:
         await force_due(harness.db, delivery["id"])
         assert await process_one(harness.db, harness.settings, delivery["id"], client)
     current, attempts, _ = await state(harness.db, delivery["id"])
@@ -165,9 +173,11 @@ async def test_permanent_http_failure_does_not_retry_or_follow_redirects(harness
 async def test_receiver_retry_after_is_honored_and_response_body_is_bounded(harness):
     _, _, _, delivery = await harness.pending()
     before = time.time()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(429, headers={"Retry-After": "12"}, text="x" * 10000)
-    )) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(429, headers={"Retry-After": "12"}, text="x" * 10000)
+        )
+    ) as client:
         assert await process_one(harness.db, harness.settings, delivery["id"], client)
     current, attempts, _ = await state(harness.db, delivery["id"])
     assert current.status == "retry" and current.due_at >= before + 12
@@ -198,9 +208,9 @@ async def test_duplicate_concurrent_claims_send_only_once(harness):
         return httpx.Response(200)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
-        results = await asyncio.gather(*(
-            process_one(harness.db, harness.settings, delivery["id"], client) for _ in range(8)
-        ))
+        results = await asyncio.gather(
+            *(process_one(harness.db, harness.settings, delivery["id"], client) for _ in range(8))
+        )
     assert results.count(True) == 1 and len(calls) == 1
     current, attempts, _ = await state(harness.db, delivery["id"])
     assert current.status == "succeeded" and current.attempts == len(attempts) == 1
@@ -211,15 +221,17 @@ async def test_expired_lease_is_recovered_and_stale_completion_is_fenced(harness
     old_claim = await claim_delivery(harness.db, harness.settings, delivery["id"])
     assert old_claim is not None
     async with harness.db.sessions() as session, session.begin():
-        await session.execute(update(Delivery).where(Delivery.id == delivery["id"]).values(
-            lease_until=time.time() - 1
-        ))
-        await session.execute(update(Endpoint).where(Endpoint.id == old_claim.endpoint_id).values(
-            next_slot_at=0
-        ))
-        await session.execute(update(Outbox).where(Outbox.delivery_id == delivery["id"]).values(
-            sent_at=time.time()
-        ))
+        await session.execute(
+            update(Delivery)
+            .where(Delivery.id == delivery["id"])
+            .values(lease_until=time.time() - 1)
+        )
+        await session.execute(
+            update(Endpoint).where(Endpoint.id == old_claim.endpoint_id).values(next_slot_at=0)
+        )
+        await session.execute(
+            update(Outbox).where(Outbox.delivery_id == delivery["id"]).values(sent_at=time.time())
+        )
     assert await recover_expired_leases(harness.db, harness.settings) == 1
     current, attempts, outbox = await state(harness.db, delivery["id"])
     assert current.status == "retry" and outbox.sent_at is None
@@ -241,9 +253,11 @@ async def test_repeated_worker_crashes_eventually_exhaust_retry_budget(harness):
         claim = await claim_delivery(harness.db, harness.settings, delivery["id"])
         assert claim is not None and claim.number == number
         async with harness.db.sessions() as session, session.begin():
-            await session.execute(update(Delivery).where(Delivery.id == delivery["id"]).values(
-                lease_until=time.time() - 1
-            ))
+            await session.execute(
+                update(Delivery)
+                .where(Delivery.id == delivery["id"])
+                .values(lease_until=time.time() - 1)
+            )
         assert await recover_expired_leases(harness.db, harness.settings) == 1
     current, attempts, _ = await state(harness.db, delivery["id"])
     assert current.status == "dead" and current.attempts == harness.settings.max_attempts
@@ -260,9 +274,9 @@ async def test_endpoint_rate_limit_does_not_block_another_endpoint_or_consume_at
     deliveries = await harness.deliveries(project["id"])
     first_ids = [item["id"] for item in deliveries if item["endpoint_id"] == first["id"]]
     second_id = next(item["id"] for item in deliveries if item["endpoint_id"] == second["id"])
-    async with httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(200)
-    )) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200))
+    ) as client:
         assert await process_one(harness.db, harness.settings, first_ids[0], client)
         assert not await process_one(harness.db, harness.settings, first_ids[1], client)
         assert await process_one(harness.db, harness.settings, second_id, client)
@@ -275,7 +289,9 @@ async def test_endpoint_rate_limit_does_not_block_another_endpoint_or_consume_at
 @pytest.mark.parametrize("delivery_status", ["pending", "retry"])
 @pytest.mark.parametrize("endpoint_busy", ["in_flight", "rate_limited"])
 async def test_busy_endpoint_defers_delivery_without_consuming_attempt(
-    harness, delivery_status, endpoint_busy,
+    harness,
+    delivery_status,
+    endpoint_busy,
 ):
     project, endpoint, _, first_delivery = await harness.pending()
     if endpoint_busy == "in_flight":
