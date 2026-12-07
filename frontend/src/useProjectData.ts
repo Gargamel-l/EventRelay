@@ -106,7 +106,6 @@ export function useProjectData(
     loading,
     refreshing,
     error,
-    setError,
     receiverMode,
     setReceiverMode,
     lastUpdated,

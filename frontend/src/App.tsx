@@ -1,26 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
-import {
-  api,
-  ApiError,
-  errorText,
-  getToken,
-  post,
-  removeToken,
-  saveToken,
-} from "./api";
+import { api, errorText, post } from "./api";
 import {
   ActivityChart,
   CopyButton,
   DeliveryTable,
   EmptyState,
-  FormError,
   Icon,
   Logo,
 } from "./components";
 import type { IconName } from "./components";
 import DeliveryDrawer from "./DeliveryDrawer";
+import Login from "./Login";
 import { useProjectData } from "./useProjectData";
+import { useProjects } from "./useProjects";
+import { useSession } from "./useSession";
 import {
   CredentialsModal,
   EndpointForm,
@@ -57,15 +50,49 @@ const num = (value: number | undefined) =>
   value === undefined ? "—" : new Intl.NumberFormat("en-US").format(value);
 
 export default function App() {
-  const [session, setSession] = useState<Session | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [authMessage, setAuthMessage] = useState("");
-  const [page, setPage] = useState<Page>("overview");
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [projectId, setProjectId] = useState(
-    sessionStorage.getItem("eventrelay.project") || "",
+  const { session, loading, message, connect, disconnect, expireSession } =
+    useSession();
+
+  if (loading) {
+    return (
+      <div className="initial-loading">
+        <Logo />
+        <span className="spinner" />
+        <p>Connecting to your relay…</p>
+      </div>
+    );
+  }
+  if (!session) return <Login message={message} onConnected={connect} />;
+
+  return (
+    <Workspace
+      session={session}
+      onDisconnect={disconnect}
+      onUnauthorized={expireSession}
+    />
   );
-  const [projectLoading, setProjectLoading] = useState(true);
+}
+
+function Workspace({
+  session,
+  onDisconnect,
+  onUnauthorized,
+}: {
+  session: Session;
+  onDisconnect: () => void;
+  onUnauthorized: () => void;
+}) {
+  const {
+    projects,
+    projectId,
+    setProjectId,
+    loading: projectLoading,
+    error: projectError,
+    reload: reloadProjects,
+    updateProjects,
+    addProject,
+  } = useProjects(onUnauthorized);
+  const [page, setPage] = useState<Page>("overview");
   const [dialog, setDialog] = useState<Dialog>(null);
   const [credentials, setCredentials] = useState<Credentials | null>(null);
   const [selectedDelivery, setSelectedDelivery] = useState<string | null>(null);
@@ -89,14 +116,6 @@ export default function App() {
     [],
   );
 
-  const expireSession = useCallback(() => {
-    removeToken();
-    setSession(null);
-    setAuthMessage(
-      "Your session expired. Enter the server admin token to reconnect.",
-    );
-    setAuthLoading(false);
-  }, []);
   const {
     overview,
     deliveries,
@@ -104,61 +123,22 @@ export default function App() {
     setEndpoints,
     loading,
     refreshing,
-    error,
-    setError,
+    error: dataError,
     receiverMode,
     setReceiverMode,
     lastUpdated,
     refresh,
-  } = useProjectData(session, projectId, expireSession);
+  } = useProjectData(session, projectId, onUnauthorized);
+  const error = projectError || dataError;
 
   useEffect(() => {
-    const token = getToken();
-    if (!token) {
-      setAuthLoading(false);
-      return;
-    }
-    const controller = new AbortController();
-    api<Session>("/api/v1/session", { signal: controller.signal }, token)
-      .then(setSession)
-      .catch((e) => {
-        if (e instanceof DOMException && e.name === "AbortError") return;
-        setAuthMessage(errorText(e));
-        removeToken();
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setAuthLoading(false);
-      });
-    return () => controller.abort();
-  }, []);
-
-  useEffect(() => {
-    if (!session) return;
-    const controller = new AbortController();
-    setProjectLoading(true);
-    api<Project[]>("/api/v1/projects", { signal: controller.signal })
-      .then((values) => {
-        setProjects(values);
-        setProjectId((current) =>
-          values.some((p) => p.id === current) ? current : values[0]?.id || "",
-        );
-        setError("");
-      })
-      .catch((e) => {
-        if (e instanceof DOMException && e.name === "AbortError") return;
-        if (e instanceof ApiError && e.status === 401) expireSession();
-        else setError(errorText(e));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setProjectLoading(false);
-      });
-    return () => controller.abort();
-  }, [session, expireSession, setError]);
-
-  useEffect(() => {
-    sessionStorage.setItem("eventrelay.project", projectId);
     setSelectedDelivery(null);
   }, [projectId]);
+
+  function retry() {
+    if (projectError) reloadProjects();
+    else refresh();
+  }
 
   function navigate(next: Page) {
     setPage(next);
@@ -171,8 +151,7 @@ export default function App() {
         "/api/v1/demo/seed",
       );
       const values = await api<Project[]>("/api/v1/projects");
-      setProjects(values);
-      setProjectId(result.project_id);
+      updateProjects(values, result.project_id);
       refresh();
       notify("Demo workspace ready. Six real events are being delivered.");
     } catch (e) {
@@ -232,24 +211,6 @@ export default function App() {
     }
   }
 
-  if (authLoading)
-    return (
-      <div className="initial-loading">
-        <Logo />
-        <span className="spinner" />
-        <p>Connecting to your relay…</p>
-      </div>
-    );
-  if (!session)
-    return (
-      <Login
-        message={authMessage}
-        onConnected={(value) => {
-          setSession(value);
-          setAuthMessage("");
-        }}
-      />
-    );
   return (
     <div className="app-shell">
       {navOpen && (
@@ -278,7 +239,11 @@ export default function App() {
             disabled={projects.length === 0}
           >
             <option value="" disabled>
-              {projectLoading ? "Loading…" : "No projects yet"}
+              {projectLoading
+                ? "Loading…"
+                : projectError
+                  ? "Projects unavailable"
+                  : "No projects yet"}
             </option>
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -343,11 +308,7 @@ export default function App() {
             </div>
             <button
               className="icon-button"
-              onClick={() => {
-                removeToken();
-                setSession(null);
-                setAuthMessage("");
-              }}
+              onClick={onDisconnect}
               title="Disconnect"
               aria-label="Disconnect"
             >
@@ -411,8 +372,10 @@ export default function App() {
             <div className="heading-actions">
               <button
                 className={`icon-button refresh-button ${refreshing ? "refreshing" : ""}`}
-                onClick={refresh}
-                disabled={!projectId || loading}
+                onClick={retry}
+                disabled={
+                  projectLoading || (!projectId && !projectError) || loading
+                }
                 aria-label="Refresh data"
                 title="Refresh data"
               >
@@ -444,7 +407,11 @@ export default function App() {
             <div className="page-error" role="alert">
               <Icon name="warning" size={18} />
               <span>{error}</span>
-              <button className="button ghost compact" onClick={refresh}>
+              <button
+                className="button ghost compact"
+                onClick={retry}
+                disabled={projectLoading}
+              >
                 Try again
                 <Icon name="refresh" size={13} />
               </button>
@@ -455,7 +422,7 @@ export default function App() {
               <span className="spinner" />
               Loading workspace…
             </div>
-          ) : !projectId ? (
+          ) : projectError && projects.length === 0 ? null : !projectId ? (
             <Welcome
               demo={session.demo_mode}
               busy={demoBusy}
@@ -531,8 +498,7 @@ export default function App() {
         <ProjectForm
           onClose={closeDialog}
           onCreated={(created, key) => {
-            setProjects((current) => [...current, created]);
-            setProjectId(created.id);
+            addProject(created);
             setDialog(null);
             setCredentials({
               kind: "project",
@@ -605,86 +571,6 @@ export default function App() {
         </div>
       )}
     </div>
-  );
-}
-
-function Login({
-  message,
-  onConnected,
-}: {
-  message: string;
-  onConnected: (session: Session) => void;
-}) {
-  const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(message);
-  async function connect(event: FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const session = await api<Session>("/api/v1/session", {}, token.trim());
-      saveToken(token.trim());
-      onConnected(session);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <main className="auth-page">
-      <section className="auth-card" aria-labelledby="auth-title">
-        <div className="auth-brand">
-          <Logo />
-        </div>
-        <header className="auth-heading">
-          <span className="eyebrow">DELIVERY CONSOLE</span>
-          <h1 id="auth-title">Open your console.</h1>
-          <p>Use your server's admin token. No username is required.</p>
-        </header>
-        <form className="auth-form" onSubmit={(event) => void connect(event)}>
-          <label className="field-label" htmlFor="admin-token">
-            Admin token
-          </label>
-          <input
-            id="admin-token"
-            type="password"
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-            autoComplete="current-password"
-            placeholder="Enter your server admin token"
-            required
-            autoFocus
-          />
-          <FormError message={error} />
-          <button className="button primary auth-submit" disabled={busy}>
-            <span>{busy ? "Connecting…" : "Open console"}</span>
-            {busy ? (
-              <span className="spinner" />
-            ) : (
-              <Icon name="arrow" size={17} />
-            )}
-          </button>
-        </form>
-        <div className="auth-help">
-          <Icon name="code" size={17} />
-          <div>
-            <strong>Find your local token</strong>
-            <p>
-              Copy the value after <code>Admin token:</code> in the terminal
-              where you started EventRelay. Use the token from your latest
-              launch.
-            </p>
-          </div>
-        </div>
-        <p className="auth-session">
-          <Icon name="key" size={13} />
-          Stored only for this browser tab's session.
-        </p>
-      </section>
-      <p className="auth-footer">EventRelay · reliable event delivery</p>
-    </main>
   );
 }
 
