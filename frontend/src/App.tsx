@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { api, ApiError, getToken, post, removeToken, saveToken } from "./api";
+import {
+  api,
+  ApiError,
+  errorText,
+  getToken,
+  post,
+  removeToken,
+  saveToken,
+} from "./api";
 import {
   ActivityChart,
   CopyButton,
@@ -12,6 +20,7 @@ import {
 } from "./components";
 import type { IconName } from "./components";
 import DeliveryDrawer from "./DeliveryDrawer";
+import { useProjectData } from "./useProjectData";
 import {
   CredentialsModal,
   EndpointForm,
@@ -46,11 +55,6 @@ type Credentials = {
 };
 const num = (value: number | undefined) =>
   value === undefined ? "—" : new Intl.NumberFormat("en-US").format(value);
-function errorText(error: unknown) {
-  return error instanceof Error
-    ? error.message
-    : "Something went wrong. Please try again.";
-}
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -61,25 +65,15 @@ export default function App() {
   const [projectId, setProjectId] = useState(
     sessionStorage.getItem("eventrelay.project") || "",
   );
-  const [overview, setOverview] = useState<Overview | null>(null);
-  const [deliveries, setDeliveries] = useState<Delivery[]>([]);
-  const [endpoints, setEndpoints] = useState<Endpoint[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
   const [projectLoading, setProjectLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [refreshTick, setRefreshTick] = useState(0);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [credentials, setCredentials] = useState<Credentials | null>(null);
   const [selectedDelivery, setSelectedDelivery] = useState<string | null>(null);
   const [toast, setToast] = useState("");
   const [navOpen, setNavOpen] = useState(false);
-  const [receiverMode, setReceiverMode] = useState<ReceiverMode>("healthy");
   const [demoBusy, setDemoBusy] = useState(false);
-  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const project = projects.find((p) => p.id === projectId);
-  const refresh = useCallback(() => setRefreshTick((value) => value + 1), []);
   const closeDialog = useCallback(() => setDialog(null), []);
   const closeDrawer = useCallback(() => setSelectedDelivery(null), []);
   const closeCredentials = useCallback(() => setCredentials(null), []);
@@ -103,6 +97,21 @@ export default function App() {
     );
     setAuthLoading(false);
   }, []);
+  const {
+    overview,
+    deliveries,
+    endpoints,
+    setEndpoints,
+    loading,
+    refreshing,
+    error,
+    setError,
+    receiverMode,
+    setReceiverMode,
+    lastUpdated,
+    refresh,
+  } = useProjectData(session, projectId, expireSession);
+
   useEffect(() => {
     const token = getToken();
     if (!token) {
@@ -144,74 +153,12 @@ export default function App() {
         if (!controller.signal.aborted) setProjectLoading(false);
       });
     return () => controller.abort();
-  }, [session, expireSession]);
+  }, [session, expireSession, setError]);
 
   useEffect(() => {
     sessionStorage.setItem("eventrelay.project", projectId);
-    setOverview(null);
-    setDeliveries([]);
-    setEndpoints([]);
     setSelectedDelivery(null);
   }, [projectId]);
-  useEffect(() => {
-    if (!session || !projectId) return;
-    const controller = new AbortController();
-    let inProgress = false;
-    let first = true;
-    async function load() {
-      if (inProgress) return;
-      inProgress = true;
-      if (first) setLoading(true);
-      else setRefreshing(true);
-      const suffix = `?project_id=${encodeURIComponent(projectId)}`;
-      try {
-        const [stats, items, targets] = await Promise.all([
-          api<Overview>(`/api/v1/overview${suffix}`, {
-            signal: controller.signal,
-          }),
-          api<Delivery[]>(`/api/v1/deliveries${suffix}&limit=100`, {
-            signal: controller.signal,
-          }),
-          api<Endpoint[]>(`/api/v1/endpoints${suffix}`, {
-            signal: controller.signal,
-          }),
-        ]);
-        if (!controller.signal.aborted) {
-          setOverview(stats);
-          setDeliveries(items);
-          setEndpoints(targets);
-          setLastUpdated(new Date());
-          setError("");
-        }
-        if (session?.demo_mode) {
-          const mode = await api<ReceiverState>(
-            "/api/v1/demo/receiver",
-            { signal: controller.signal },
-          );
-          if (!controller.signal.aborted) setReceiverMode(mode.mode);
-        }
-      } catch (e) {
-        if (e instanceof DOMException && e.name === "AbortError") return;
-        if (e instanceof ApiError && e.status === 401) expireSession();
-        else if (!controller.signal.aborted) setError(errorText(e));
-      } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-          setRefreshing(false);
-        }
-        inProgress = false;
-        first = false;
-      }
-    }
-    void load();
-    const interval = setInterval(() => {
-      if (!document.hidden) void load();
-    }, 3000);
-    return () => {
-      controller.abort();
-      clearInterval(interval);
-    };
-  }, [session, projectId, refreshTick, expireSession]);
 
   function navigate(next: Page) {
     setPage(next);

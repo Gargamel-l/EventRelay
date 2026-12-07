@@ -19,6 +19,12 @@ export class ApiError extends Error {
   }
 }
 
+export function errorText(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : "Something went wrong. Please try again.";
+}
+
 export async function api<T>(
   path: string,
   options: RequestInit = {},
