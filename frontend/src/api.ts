@@ -53,10 +53,15 @@ export async function api<T>(
   return response.json() as Promise<T>;
 }
 
-export function post<T>(path: string, body?: unknown): Promise<T> {
+export function post<T>(
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   return api<T>(path, {
     method: "POST",
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
 }
 

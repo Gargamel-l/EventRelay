@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { post } from "./api";
 import { CopyButton, FormError, FormFooter, Icon, Modal } from "./components";
+import { useFormSubmit } from "./useFormSubmit";
 import type {
   Endpoint,
   EndpointCreateResponse,
@@ -9,6 +9,15 @@ import type {
   Project,
   ProjectCreateResponse,
 } from "./types";
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 export function ProjectForm({
   onClose,
@@ -18,28 +27,31 @@ export function ProjectForm({
   onCreated: (project: Project, key: string) => void;
 }) {
   const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { busy, error, setError, submit: createProject } =
+    useFormSubmit<ProjectCreateResponse>(
+      "/api/v1/projects",
+      (project) => onCreated(project, project.api_key),
+      "Could not create project",
+    );
+
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const project = await post<ProjectCreateResponse>(
-        "/api/v1/projects",
-        { name: name.trim() },
-      );
-      onCreated(project, project.api_key);
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "Could not create project");
-      setBusy(false);
+    if (busy) return;
+
+    const projectName = name.trim();
+    if (!projectName) {
+      setError("Enter a project name.");
+      return;
     }
+    await createProject({ name: projectName });
   }
+
   return (
     <Modal
       title="Give your events a home."
       subtitle="A project keeps your endpoints, API key and event history together."
       onClose={onClose}
+      closeDisabled={busy}
     >
       <form onSubmit={(e) => void submit(e)}>
         <label className="field-label" htmlFor="project-name">
@@ -76,38 +88,61 @@ export function EndpointForm({
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [eventTypes, setEventTypes] = useState("*");
-  const [rateLimit, setRateLimit] = useState(5);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [rateLimit, setRateLimit] = useState("5");
+  const { busy, error, setError, submit: createEndpoint } =
+    useFormSubmit<EndpointCreateResponse>(
+      "/api/v1/endpoints",
+      (endpoint) => onCreated(endpoint, endpoint.secret),
+      "Could not create endpoint",
+    );
+
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const endpoint = await post<EndpointCreateResponse>(
-        "/api/v1/endpoints",
-        {
-          project_id: projectId,
-          name: name.trim(),
-          url: url.trim(),
-          event_types: eventTypes
-            .split(",")
-            .map((eventType) => eventType.trim())
-            .filter(Boolean),
-          rate_limit_per_second: rateLimit,
-        },
-      );
-      onCreated(endpoint, endpoint.secret);
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "Could not create endpoint");
-      setBusy(false);
+    if (busy) return;
+
+    const endpointName = name.trim();
+    const endpointUrl = url.trim();
+    const types = eventTypes
+      .split(",")
+      .map((eventType) => eventType.trim())
+      .filter(Boolean);
+    const rate = Number(rateLimit);
+
+    if (!endpointName) {
+      setError("Enter an endpoint name.");
+      return;
     }
+    if (!isHttpUrl(endpointUrl)) {
+      setError("Enter a valid HTTP or HTTPS destination URL.");
+      return;
+    }
+    if (types.length === 0 || types.length > 30) {
+      setError("Enter between 1 and 30 event types.");
+      return;
+    }
+    if (types.some((eventType) => [...eventType].length > 100)) {
+      setError("Each event type must contain no more than 100 characters.");
+      return;
+    }
+    if (!Number.isInteger(rate) || rate < 1 || rate > 100) {
+      setError("Delivery rate must be a whole number between 1 and 100.");
+      return;
+    }
+    await createEndpoint({
+      project_id: projectId,
+      name: endpointName,
+      url: endpointUrl,
+      event_types: types,
+      rate_limit_per_second: rate,
+    });
   }
+
   return (
     <Modal
       title="Connect a destination."
       subtitle="EventRelay will send a signed HTTP POST to this URL."
       onClose={onClose}
+      closeDisabled={busy}
     >
       <form onSubmit={(e) => void submit(e)}>
         <label className="field-label" htmlFor="endpoint-name">
@@ -159,9 +194,10 @@ export function EndpointForm({
               id="endpoint-rate"
               type="number"
               min="1"
-              max="1000"
+              max="100"
+              step="1"
               value={rateLimit}
-              onChange={(e) => setRateLimit(Number(e.target.value))}
+              onChange={(e) => setRateLimit(e.target.value)}
               required
             />
             <p className="field-hint">Applied independently per endpoint.</p>
@@ -190,11 +226,31 @@ export function EventForm({
     '{\n  "order_id": "ord_1042",\n  "amount": 2490,\n  "currency": "RUB"\n}',
   );
   const [idempotencyKey, setIdempotencyKey] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { busy, error, setError, submit: publishEvent } =
+    useFormSubmit<EventPublishResponse>(
+      "/api/v1/events",
+      (result) =>
+        onCreated(
+          result.duplicate
+            ? "Existing event returned — no duplicate delivery created."
+            : `Event accepted. ${result.deliveries} ${result.deliveries === 1 ? "delivery" : "deliveries"} queued.`,
+        ),
+      "Could not publish event",
+    );
+
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
+    if (busy) return;
+
     setError("");
+    const type = eventType.trim();
+    const key = idempotencyKey.trim();
+    if (!/^[a-zA-Z0-9_.-]+$/.test(type)) {
+      setError(
+        "Event type can only contain letters, numbers, dots, underscores or hyphens.",
+      );
+      return;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(payload);
@@ -208,29 +264,20 @@ export function EventForm({
       setError("Payload must be a JSON object.");
       return;
     }
-    setBusy(true);
-    try {
-      const result = await post<EventPublishResponse>("/api/v1/events", {
-        project_id: projectId,
-        event_type: eventType.trim(),
-        payload: parsed,
-        ...(idempotencyKey.trim() ? { idempotency_key: idempotencyKey.trim() } : {}),
-      });
-      onCreated(
-        result.duplicate
-          ? "Existing event returned — no duplicate delivery created."
-          : `Event accepted. ${result.deliveries} ${result.deliveries === 1 ? "delivery" : "deliveries"} queued.`,
-      );
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "Could not publish event");
-      setBusy(false);
-    }
+    await publishEvent({
+      project_id: projectId,
+      event_type: type,
+      payload: parsed,
+      ...(key ? { idempotency_key: key } : {}),
+    });
   }
+
   return (
     <Modal
       title="Send your next event."
       subtitle="The event is saved before delivery. You can trace every attempt."
       onClose={onClose}
+      closeDisabled={busy}
       wide
     >
       <form onSubmit={(e) => void submit(e)}>

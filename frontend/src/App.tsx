@@ -133,6 +133,9 @@ function Workspace({
 
   useEffect(() => {
     setSelectedDelivery(null);
+    setDialog((current) =>
+      current === "endpoint" || current === "event" ? null : current,
+    );
   }, [projectId]);
 
   function retry() {
@@ -511,6 +514,7 @@ function Workspace({
       )}
       {dialog === "endpoint" && projectId && (
         <EndpointForm
+          key={projectId}
           projectId={projectId}
           onClose={closeDialog}
           onCreated={(endpoint, secret) => {
@@ -527,6 +531,7 @@ function Workspace({
       )}
       {dialog === "event" && projectId && (
         <EventForm
+          key={projectId}
           projectId={projectId}
           endpointCount={endpoints.filter((e) => e.enabled).length}
           onClose={closeDialog}

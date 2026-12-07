@@ -257,12 +257,14 @@ export function Modal({
   children,
   onClose,
   wide = false,
+  closeDisabled = false,
 }: {
   title: string;
   subtitle?: string;
   children: ReactNode;
   onClose: () => void;
   wide?: boolean;
+  closeDisabled?: boolean;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -271,8 +273,16 @@ export function Modal({
       "input, textarea, select, button",
     );
     initialFocus?.focus();
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = "";
+      previousFocus?.focus();
+    };
+  }, []);
+
+  useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !closeDisabled) onClose();
       if (event.key !== "Tab" || !dialogRef.current) return;
 
       const focusableElements = [
@@ -282,27 +292,28 @@ export function Modal({
       ];
       const firstElement = focusableElements[0];
       const lastElement = focusableElements[focusableElements.length - 1];
-      if (event.shiftKey && document.activeElement === firstElement) {
+      const activeElement = document.activeElement;
+      if (!focusableElements.some((element) => element === activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? lastElement : firstElement)?.focus();
+      } else if (event.shiftKey && activeElement === firstElement) {
         event.preventDefault();
         lastElement?.focus();
-      } else if (!event.shiftKey && document.activeElement === lastElement) {
+      } else if (!event.shiftKey && activeElement === lastElement) {
         event.preventDefault();
         firstElement?.focus();
       }
     }
     document.addEventListener("keydown", handleKeyDown);
-    document.body.style.overflow = "hidden";
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
-      document.body.style.overflow = "";
-      previousFocus?.focus();
     };
-  }, [onClose]);
+  }, [onClose, closeDisabled]);
   return (
     <div
       className="modal-backdrop"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !closeDisabled) onClose();
       }}
     >
       <div
@@ -322,6 +333,7 @@ export function Modal({
             className="icon-button"
             onClick={onClose}
             aria-label="Close dialog"
+            disabled={closeDisabled}
           >
             <Icon name="close" />
           </button>
@@ -351,7 +363,12 @@ export function FormFooter({
 }) {
   return (
     <div className="modal-footer">
-      <button type="button" className="button secondary" onClick={onClose}>
+      <button
+        type="button"
+        className="button secondary"
+        onClick={onClose}
+        disabled={busy}
+      >
         Cancel
       </button>
       <button type="submit" className="button primary" disabled={busy}>
